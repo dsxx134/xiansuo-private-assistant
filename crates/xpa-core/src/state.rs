@@ -411,7 +411,7 @@ pub fn evaluate_runtime_state(input: &RuntimeCheckInput) -> RuntimeEvaluation {
 /// 当平台参数非法或环境处于 `env_unready` / `version_gated` / `key_missing_or_invalid` 任一拦截态时返回结构化错误。
 pub fn validate_session_request(input: &RuntimeCheckInput) -> Result<SessionReadySummary, CommandError> {
     let platform = normalize_platform(input.platform.as_deref());
-    if !matches!(platform.as_str(), "windows" | "macos" | "linux") {
+    if !matches!(platform.as_str(), "windows" | "macos") {
         return Err(CommandError {
             code: "INVALID_ARGUMENTS".into(),
             state: RuntimeReadinessState::EnvUnready,
@@ -652,9 +652,16 @@ mod tests {
 
         let bad_platform = RuntimeCheckInput {
             platform: Some("plan9".into()),
-            ..ready
+            ..ready.clone()
         };
         let err = validate_session_request(&bad_platform).unwrap_err();
         assert_eq!(err.code, "INVALID_ARGUMENTS");
+
+        let linux_platform = RuntimeCheckInput {
+            platform: Some("linux".into()),
+            ..ready
+        };
+        let err_linux = validate_session_request(&linux_platform).unwrap_err();
+        assert_eq!(err_linux.code, "INVALID_ARGUMENTS");
     }
 }

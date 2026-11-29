@@ -86,15 +86,30 @@ pub mod commands {
     }
 }
 
-/// 构建带全部已注册 IPC 命令的 Tauri Builder。
-fn configure_builder<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder.invoke_handler(tauri::generate_handler![
-        commands::health_check,
-        commands::evaluate_runtime_state,
-        commands::validate_session_request,
-        commands::get_engine_capabilities,
-        commands::report_ipc_verification,
-    ])
+/// 构建带已注册 IPC 命令的 Tauri Builder。
+///
+/// 仅在 `--verify-ipc` 实窗双路验真模式下额外注册 `report_ipc_verification`（其内部会调用 `app.exit`），
+/// 避免普通运行模式下渲染层误触退出命令。
+fn configure_builder<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    verify_ipc_mode: bool,
+) -> tauri::Builder<R> {
+    if verify_ipc_mode {
+        builder.invoke_handler(tauri::generate_handler![
+            commands::health_check,
+            commands::evaluate_runtime_state,
+            commands::validate_session_request,
+            commands::get_engine_capabilities,
+            commands::report_ipc_verification,
+        ])
+    } else {
+        builder.invoke_handler(tauri::generate_handler![
+            commands::health_check,
+            commands::evaluate_runtime_state,
+            commands::validate_session_request,
+            commands::get_engine_capabilities,
+        ])
+    }
 }
 
 /// 桌面端入口函数。
@@ -105,7 +120,7 @@ fn configure_builder<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
 pub fn run() {
     let verify_ipc_mode = std::env::args().any(|arg| arg == "--verify-ipc");
 
-    let builder = configure_builder(tauri::Builder::default());
+    let builder = configure_builder(tauri::Builder::default(), verify_ipc_mode);
 
     let builder = if verify_ipc_mode {
         builder.on_page_load(|webview, payload| {
@@ -227,7 +242,7 @@ mod tests {
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn build_test_app() -> tauri::App<tauri::test::MockRuntime> {
-        configure_builder(mock_builder())
+        configure_builder(mock_builder(), false)
             .build(mock_context(noop_assets()))
             .expect("mock tauri app should build")
     }
@@ -237,11 +252,16 @@ mod tests {
         cmd: &str,
         body: Value,
     ) -> Result<Value, Value> {
+        let origin = if cfg!(any(windows, target_os = "android")) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
         let req = InvokeRequest {
             cmd: cmd.into(),
             callback: CallbackFn(0),
             error: CallbackFn(1),
-            url: Url::parse("http://tauri.localhost").expect("valid localhost url"),
+            url: Url::parse(origin).expect("valid localhost url"),
             body: InvokeBody::Json(body),
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
@@ -250,6 +270,26 @@ mod tests {
             Ok(body) => Ok(body.deserialize().expect("valid success json")),
             Err(value) => Err(value),
         }
+    }
+
+    #[test]
+    fn normal_mode_does_not_expose_report_ipc_verification() {
+        let app = build_test_app();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview");
+
+        let err = invoke_cmd(
+            &webview,
+            "report_ipc_verification",
+            json!({ "reportJson": "{}", "ok": true }),
+        )
+        .expect_err("report_ipc_verification must not be registered in normal mode");
+        assert!(
+            err.as_str()
+                .is_some_and(|msg| msg.contains("report_ipc_verification")),
+            "unexpected rejection payload: {err:?}"
+        );
     }
 
     #[test]

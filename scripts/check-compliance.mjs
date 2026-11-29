@@ -61,6 +61,7 @@ const FORBIDDEN_PATH_TOKENS = [
   "macos_key_helper",
   "linux_key_helper",
   "image_download",
+  "hook.rs",
   "shellcode.rs",
   "weflow-silk",
   "weflow_silk",
@@ -71,6 +72,11 @@ const FORBIDDEN_CODE_PATTERNS = [
   { name: "macos_key_helper", regex: /\bmacos_key_helper\b/i },
   { name: "linux_key_helper", regex: /\blinux_key_helper\b/i },
   { name: "image_download", regex: /\bimage_download\b/i },
+  { name: "hook.rs", regex: /\bhook\.rs\b/i },
+  { name: "image_key_scan", regex: /\bimage_key_scan\b/i },
+  { name: "WriteProcessMemory", regex: /\bWriteProcessMemory\b/ },
+  { name: "CreateRemoteThread", regex: /\bCreateRemoteThread\b/ },
+  { name: "VirtualAllocEx", regex: /\bVirtualAllocEx\b/ },
   { name: "shellcode", regex: /\bshellcode\b/i },
   { name: "weflow-silk", regex: /\bweflow[-_]silk\b/i },
   { name: "Moect", regex: /\b(?:mofan6|moect)\b/i },
@@ -426,13 +432,24 @@ function checkJsDirectDependencyLicenses(errors, stats) {
     ...Object.keys(pkgJson.devDependencies ?? {}),
   ];
   const nodeModules = path.join(REPO_ROOT, "node_modules");
+  if (directNames.length === 0) {
+    return;
+  }
   if (!fs.existsSync(nodeModules)) {
+    errors.push(
+      "[JS_DEPS_MISSING] 检测到 package.json 声明了前端依赖，但缺少 node_modules，拒绝静默跳过前端依赖许可扫描（请先运行 pnpm install --frozen-lockfile）"
+    );
     return;
   }
 
   for (const name of directNames) {
     const depPkgPath = path.join(nodeModules, ...name.split("/"), "package.json");
-    if (!fs.existsSync(depPkgPath)) continue;
+    if (!fs.existsSync(depPkgPath)) {
+      errors.push(
+        `[JS_DEP_PACKAGE_MISSING] 缺少直接前端依赖 ${name} 的 package.json，无法验证许可`
+      );
+      continue;
+    }
     const depPkg = JSON.parse(fs.readFileSync(depPkgPath, "utf8"));
     const lic = typeof depPkg.license === "string" ? depPkg.license : depPkg.license?.type;
     stats.jsDirectDepsChecked += 1;
