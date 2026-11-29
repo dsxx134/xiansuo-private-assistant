@@ -1,0 +1,38 @@
+[package]
+name = "xpa-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+anyhow.workspace = true
+cbc.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+ecb.workspace = true
+flate2.workspace = true
+heic-rs.workspace = true
+jpeg-decoder.workspace = true
+md-5.workspace = true
+memchr.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
+rust_h265.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+walkdir.workspace = true
+xpa-native = { path = "../xpa-native" }
+
+[dev-dependencies]
+jpeg-encoder.workspace = true
+proptest.workspace = true
+rand.workspace = true
+xpa-native = { path = "../xpa-native", features = ["test-fixtures"] }

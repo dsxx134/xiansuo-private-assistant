@@ -1,0 +1,372 @@
+//! 纯硬盘图片密钥推导：只读取 `kvcomm` 中的文件名和账号的本地缩略图来推导密钥，
+//! 零进程接触、零原生辅助程序、零微信内存读取。
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::error::{AppError, AppResult};
+use crate::keys::{clean_wxid, derive_image_keys, scan_templates, verify_derived_aes_key};
+
+/// 扫描预算未给出时，为找样本缩略图最多遍历账号目录中的多少个条目。
+pub const DEFAULT_SCAN_BUDGET: usize = 10_000;
+/// 最多保留多少张样本缩略图（最近修改的）。
+const TEMPLATE_LIMIT: usize = 32;
+/// 完整核对密钥时读入的样本文件的大小上限，更大的样本不用。
+const MAX_SAMPLE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 读出 code 的 `kvcomm` 文件，以及读取文件名的方式。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CandidateSource {
+    /// 文件的路径。
+    pub path: PathBuf,
+    /// 读取文件名的方式：`loose_decimal_tokens`，即下划线之间的每个数字都当作一个 code。
+    pub parsing: &'static str,
+}
+
+/// `kvcomm` 的文件名中的一个 code，可能推导出图片密钥。
+#[derive(Debug, Serialize)]
+pub struct CodeCandidate {
+    /// 这个 code。
+    pub code: u32,
+    /// 文件名中有它的文件。
+    pub sources: Vec<CandidateSource>,
+}
+
+/// `kvcomm` 文件夹中读不了的目录或文件。
+#[derive(Debug, Serialize)]
+pub struct CollectionError {
+    /// 目录或文件的路径。
+    pub path: PathBuf,
+    /// I/O 错误的种类，用 Rust 的名称（`NotFound`、`PermissionDenied` 等）。
+    pub kind: String,
+}
+
+/// 从 `kvcomm` 文件夹读出的 code，以及读不了的部分。
+#[derive(Debug, Default, Serialize)]
+pub struct CodeCollection {
+    /// 各个 code，从小到大排列。
+    pub candidates: Vec<CodeCandidate>,
+    /// 能列出内容的文件夹数。
+    pub readable_directories: usize,
+    /// 读不了的部分，按路径排序。
+    pub errors: Vec<CollectionError>,
+}
+
+/// 从 `kvcomm` 的文件名读出候选 code：只看 `key_` 开头的文件名（可以去掉末尾的 `.statistic`），
+/// 取以下划线分隔的 ASCII 十进制字段，范围为 `1..=u32::MAX`。每个数字都只是宽松的候选，不是密钥。
+fn parse_codes(name: &str) -> BTreeSet<u32> {
+    let Some(name) = name.strip_prefix("key_") else {
+        return BTreeSet::new();
+    };
+    let name = name.strip_suffix(".statistic").unwrap_or(name);
+    name.split('_')
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|s| s.parse::<u32>().ok())
+        .filter(|n| *n != 0)
+        .collect()
+}
+
+/// 从给定的目录中按确定的顺序收集候选 code，保留每个不同的来源。
+/// 部分目录或条目读不了时，结果同时保留能用的候选和 I/O 的诊断信息。
+pub fn collect_codes(directories: &[PathBuf]) -> CodeCollection {
+    let mut result = CodeCollection::default();
+    let mut candidates = BTreeMap::<u32, BTreeSet<CandidateSource>>::new();
+    let directories: BTreeSet<_> = directories.iter().collect();
+    for dir in directories {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                result.readable_directories += 1;
+                entries
+            }
+            Err(e) => {
+                result.errors.push(CollectionError {
+                    path: dir.clone(),
+                    kind: format!("{:?}", e.kind()),
+                });
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    result.errors.push(CollectionError {
+                        path: dir.clone(),
+                        kind: format!("{:?}", e.kind()),
+                    });
+                    continue;
+                }
+            };
+            match entry.file_type() {
+                Ok(t) if t.is_file() => {
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue };
+                    for code in parse_codes(name) {
+                        candidates.entry(code).or_default().insert(CandidateSource {
+                            path: entry.path(),
+                            parsing: "loose_decimal_tokens",
+                        });
+                    }
+                }
+                Err(e) => result.errors.push(CollectionError {
+                    path: entry.path(),
+                    kind: format!("{:?}", e.kind()),
+                }),
+                _ => {}
+            }
+        }
+    }
+    result
+        .errors
+        .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.kind.cmp(&b.kind)));
+    result.candidates = candidates
+        .into_iter()
+        .map(|(code, sources)| CodeCandidate {
+            code,
+            sources: sources.into_iter().collect(),
+        })
+        .collect();
+    result
+}
+
+/// 选定账号自己的身份：配置的 wxid 和账号目录名，清洗后去重；不含兄弟账号的名称和 `unknown`。
+pub fn account_identities(account: &Path, configured_wxid: Option<&str>) -> BTreeSet<String> {
+    configured_wxid
+        .into_iter()
+        .chain(account.file_name().and_then(|s| s.to_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown")
+        .map(clean_wxid)
+        .collect()
+}
+
+/// 用 `aes` 和 `xor` 完整解密 `path` 处的样本：能解码成 JPEG，且 JPEG 的结束标记落在 XOR 尾段中，
+/// 才能证实推导出的 XOR 密钥。只检查文件头，或者样本没有 XOR 尾段，都无法验证整组密钥。
+fn verify_pair(path: &Path, aes: &str, xor: u8) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut data = Vec::new();
+    if file
+        .take(MAX_SAMPLE_BYTES + 1)
+        .read_to_end(&mut data)
+        .is_err()
+        || data.len() as u64 > MAX_SAMPLE_BYTES
+        || data.len() < 31
+    {
+        return false;
+    }
+    let Some(&[.., x0, x1, x2, x3]) = data.first_chunk::<14>() else {
+        return false;
+    };
+    if crate::decrypt::detect_dat_version(&data) != 2 || i32::from_le_bytes([x0, x1, x2, x3]) < 2 {
+        return false;
+    }
+    let Some(key) = crate::decrypt::parse_aes_key(aes) else {
+        return false;
+    };
+    let Ok(decoded) = crate::decrypt::decrypt_dat(&data, xor, Some(&key)) else {
+        return false;
+    };
+    if decoded.ext != ".jpg" || !decoded.data.ends_with(&[0xff, 0xd9]) {
+        return false;
+    }
+    let mut decoder = jpeg_decoder::Decoder::new(decoded.data.as_slice());
+    // 不让畸形样本的尺寸导致分配没有上限的像素缓冲区。
+    decoder.set_max_decoding_buffer_size(64 * 1024 * 1024);
+    decoder.decode().is_ok_and(|pixels| !pixels.is_empty())
+}
+
+/// `account` 处账号的图片密钥（`key image`）：由 `directories` 中的 code 和账号的身份推导，
+/// 用账号目录前 `budget` 个条目中找到的缩略图核对。
+///
+/// # Errors
+/// 没有目录或预算为 0 时返回用法错误。目录都读不了、没有候选 code、找不到样本缩略图、
+/// 没有 code 推导出的密钥能打开样本，或者有不止一组密钥能打开时，返回对应的 `image_key_*` 错误（退出码 4），
+/// 详情中附带采集和扫描的诊断信息。
+pub fn acquire_image_keys(
+    directories: &[PathBuf],
+    account: &Path,
+    wxid: Option<&str>,
+    budget: usize,
+) -> AppResult<crate::contract::ImageKeys> {
+    if directories.is_empty() || budget == 0 {
+        return Err(AppError::usage(
+            "image-key acquisition needs kvcomm directories and a nonzero scan budget\nNo kvcomm directory was found: pass --kvcomm-dir, and keep --scan-budget above 0.",
+        ));
+    }
+    let collection = collect_codes(directories);
+    let collection_diagnostics = json!({
+        "readable_directories": collection.readable_directories,
+        "candidate_codes": collection.candidates.len(), "errors": collection.errors,
+    });
+    let fail = |code, message: &str, scan: Option<Value>| {
+        AppError::new(code, message, 4)
+            .with_details(json!({ "collection": collection_diagnostics, "scan": scan }))
+    };
+    if collection.readable_directories == 0 {
+        return Err(fail(
+            "image_key_directory_unreadable",
+            "No kvcomm directory could be read",
+            None,
+        ));
+    }
+    if collection.candidates.is_empty() {
+        return Err(fail(
+            "image_key_no_candidates",
+            "No candidate code found in the kvcomm filenames",
+            None,
+        ));
+    }
+    let identities = account_identities(account, wxid);
+    let scan = scan_templates(account, budget, TEMPLATE_LIMIT);
+    let diagnostics =
+        serde_json::to_value(&scan).map_err(|err| AppError::runtime(format!("{err:#}")))?;
+    if scan.templates.is_empty() {
+        return Err(fail(
+            "image_key_no_template",
+            "No valid V2 thumbnail found in the selected account",
+            Some(diagnostics),
+        ));
+    }
+    // 以推导出的密钥组合为键，而不是 code 与 wxid 的组合或枚举的顺序
+    let mut matches = BTreeMap::<(u8, String), (bool, BTreeSet<CandidateSource>)>::new();
+    for identity in identities {
+        for candidate in &collection.candidates {
+            let (xor, aes) = derive_image_keys(candidate.code.into(), &identity);
+            let templates: Vec<_> = scan
+                .templates
+                .iter()
+                .filter(|t| verify_derived_aes_key(&aes, &t.cipher))
+                .collect();
+            if templates.is_empty() {
+                continue;
+            }
+            let verified = templates
+                .iter()
+                .any(|t| t.tail_xor == Some(xor) && verify_pair(&t.path, &aes, xor));
+            let entry = matches.entry((xor, aes)).or_default();
+            entry.0 |= verified;
+            entry.1.extend(candidate.sources.iter().cloned());
+        }
+    }
+    if matches.is_empty() {
+        return Err(fail(
+            "image_key_verification_failed",
+            "The cached codes do not match the selected account's V2 samples",
+            Some(diagnostics),
+        ));
+    }
+    // 也通过了完整 JPEG 验证的组合，优先于只是碰巧解出图片头的组合
+    if matches.len() > 1 && matches.values().filter(|m| m.0).count() == 1 {
+        matches.retain(|_, m| m.0);
+    }
+    let mut pairs = matches.into_iter();
+    let (Some(((xor, aes), (verified, sources))), None) = (pairs.next(), pairs.next()) else {
+        return Err(fail(
+            "image_key_ambiguous",
+            "Multiple distinct image-key pairs match the selected account; no pair was chosen",
+            Some(diagnostics),
+        ));
+    };
+    Ok(crate::contract::ImageKeys {
+        image_xor_key: Some(xor),
+        image_aes_key: Some(aes),
+        verified,
+        xor_verified: verified,
+        verification: if verified {
+            "jpeg_decode_and_xor_tail"
+        } else {
+            "aes_header_only"
+        }
+        .into(),
+        sources: sources.into_iter().collect(),
+        collection: collection_diagnostics,
+        scan: diagnostics,
+        saved: Vec::new(),
+    })
+}
+
+/// Linux 微信在用户主目录下的 `xwechat` 目录。
+const LINUX_XWECHAT_ROOTS: [&str; 3] = [
+    ".xwechat",
+    "Documents/WeChat_Data/home/.xwechat",
+    "Documents/.xwechat",
+];
+
+/// macOS 微信 4 在用户主目录下存放 `net*/kvcomm` 目录的目录（#869）。
+const MACOS_APP_DATA: &str = "Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data";
+
+/// 这个平台上 `kvcomm` 的位置是否已知；已知时 `key image` 不需要 `--kvcomm-dir`。
+pub const HAS_DEFAULT_KVCOMM_DIRS: bool = cfg!(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_arch = "x86_64")
+));
+
+/// 微信保存的、已经存在的 `net*/kvcomm` 目录（`net`、`net_1` 等）。
+///
+/// Windows 上在 `%APPDATA%\Tencent\xwechat` 下，macOS 上在微信容器中的 `app_data` 下，
+/// Linux x64 上在用户主目录的各个 `xwechat` 目录下；在 `sudo` 下用户主目录取调用者的（#861）。
+/// 其他平台没有已知的位置，调用方必须明确给出目录。
+pub fn default_kvcomm_dirs() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return Vec::new();
+        };
+        return net_kvcomm_dirs(&Path::new(&appdata).join("Tencent").join("xwechat"));
+    }
+    if !HAS_DEFAULT_KVCOMM_DIRS {
+        return Vec::new();
+    }
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    if cfg!(target_os = "macos") {
+        return net_kvcomm_dirs(&home.join(MACOS_APP_DATA));
+    }
+    let dirs: BTreeSet<_> = LINUX_XWECHAT_ROOTS
+        .iter()
+        .flat_map(|root| net_kvcomm_dirs(&home.join(root)))
+        .collect();
+    dirs.into_iter().collect()
+}
+
+/// `xwechat` 下的 `net*/kvcomm` 目录，已排序。
+fn net_kvcomm_dirs(xwechat: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(xwechat) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("net"))
+        .map(|e| e.path().join("kvcomm"))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_kvcomm_dirs_lists_each_net_directory_with_a_kvcomm() {
+        let dir = xpa_native::fixture::TestDir::new("xpa-kvcomm-dirs");
+        for name in ["net_1/kvcomm", "net/kvcomm", "other/kvcomm", "net_2"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        assert_eq!(
+            net_kvcomm_dirs(&dir),
+            [
+                dir.join("net").join("kvcomm"),
+                dir.join("net_1").join("kvcomm")
+            ]
+        );
+        assert!(net_kvcomm_dirs(&dir.join("missing")).is_empty());
+    }
+}

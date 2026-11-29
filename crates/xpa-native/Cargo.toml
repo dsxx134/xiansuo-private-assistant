@@ -1,0 +1,53 @@
+[package]
+name = "xpa-native"
+version.workspace = true
+edition.workspace = true
+license = "Unlicense"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+aes.workspace = true
+anyhow.workspace = true
+cbc.workspace = true
+hmac.workspace = true
+md-5.workspace = true
+memchr.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zstd.workspace = true
+tempfile = { workspace = true, optional = true }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Win32_System_Memory",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Kernel",
+  "Win32_System_SystemInformation",
+  "Win32_System_Console",
+  "Win32_System_LibraryLoader",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+] }
+
+[dev-dependencies]
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+proptest.workspace = true
+tempfile.workspace = true
+
+[features]
+# 让其他 crate 的测试也能用合成账号生成器（src/fixture.rs）。
+test-fixtures = ["dep:tempfile"]

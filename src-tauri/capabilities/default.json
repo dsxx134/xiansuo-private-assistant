@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "线索 AI 私域助手最小权限默认能力集",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

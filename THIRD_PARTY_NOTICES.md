@@ -10,6 +10,7 @@
 - **使用范围**：仅复用纯只读 SQLCipher 按页内存解密、聊天/联系人/朋友圈只读解析、纯硬盘缓存图片密钥推导及基础导出能力。
 
 ### `wx_key` (`windows_db_key` 模块)
+- **源码保留路径**：`crates/xpa-native/src/windows_db_key/LICENSE`
 - **许可**：MIT License
 - **版权声明**：
   ```text
@@ -35,6 +36,11 @@
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
   ```
+
+### `[patch.crates-io]` 已核验宽松许可补丁分支
+以下两个来自 WeFlow 上游的 Rust 依赖补丁已在切片 1 逐一核验其 `Cargo.toml` 许可声明均为宽松双许可，且持续受 `scripts/check-compliance.mjs` 自动化检查约束：
+1. `heic-rs`（`https://github.com/334456777/heic-rs@ea533996610641500e9cd038b5b55bc4a915abf3`）：`MIT OR Apache-2.0`（用于纯 Rust 解码微信 WXGF 4:2:2 / 4:4:4 静态图像）。
+2. `sha2`（`https://github.com/334456777/hashes@e717feec478ba9f18a0942bf7bc73194284a3eb7`）：`MIT OR Apache-2.0`（用于提升 SQLCipher 页密钥派生性能）。
 
 ## 2. 明确物理剔除与零拷贝红线
 

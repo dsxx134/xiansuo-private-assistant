@@ -1,0 +1,100 @@
+[workspace]
+members = [
+  "crates/xpa-native",
+  "crates/xpa-core",
+  "src-tauri",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.rust]
+elided_lifetimes_in_paths = "warn"
+missing_copy_implementations = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
+cast_possible_truncation = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+large_futures = "warn"
+redundant_clone = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+collapsible_else_if = "warn"
+elidable_lifetime_names = "warn"
+explicit_iter_loop = "warn"
+filter_map_next = "warn"
+ignored_unit_patterns = "warn"
+implicit_clone = "warn"
+manual_let_else = "warn"
+manual_string_new = "warn"
+needless_continue = "warn"
+needless_raw_string_hashes = "warn"
+semicolon_if_nothing_returned = "warn"
+single_char_pattern = "warn"
+uninlined_format_args = "warn"
+unnested_or_patterns = "warn"
+cast_lossless = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+cast_precision_loss = "warn"
+borrow_as_ptr = "warn"
+ptr_as_ptr = "warn"
+ref_as_ptr = "warn"
+
+[workspace.dependencies]
+aes = "0.9"
+aes-gcm = "0.11"
+anyhow = "1.0.98"
+cbc = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "7.0.0"
+ecb = "0.2"
+flate2 = "1"
+heic-rs = { version = "0.1", default-features = false, features = ["std"] }
+hmac = "0.13"
+jpeg-decoder = { version = "0.3", default-features = false }
+jpeg-encoder = "0.7"
+md-5 = "0.11"
+memchr = "2"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+rand = "0.10"
+regex = "1"
+regex-syntax = "0.8"
+rusqlite = { version = "0.40", features = ["bundled", "serialize"] }
+rust_h265 = "0.4"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = { version = "1.0.140", features = ["preserve_order"] }
+sha2 = "0.11.1"
+tempfile = "3.27"
+thiserror = "2.0.12"
+url = "2.5"
+walkdir = "2.5.0"
+zstd = "0.14"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.xpa-native]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# 以下两个定制补丁分支已在 XSV-111 核验许可均为 `MIT OR Apache-2.0`：
+# - heic-rs: 修复 4:2:2 / 4:4:4 帧内解码与 HEVC 解码提速
+# - sha2: 启用 AVX2 + BMI1/BMI2 运行时 SHA-512 加速（提升 SQLCipher KDF 性能）
+[patch.crates-io]
+heic-rs = { git = "https://github.com/334456777/heic-rs", rev = "ea533996610641500e9cd038b5b55bc4a915abf3" }
+sha2 = { git = "https://github.com/334456777/hashes", rev = "e717feec478ba9f18a0942bf7bc73194284a3eb7" }

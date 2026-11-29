@@ -1,0 +1,30 @@
+[package]
+name = "xiansuo-private-assistant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "线索 AI 私域助手：100% 本地只读微信朋友圈与聊天记录整理桌面端"
+
+[lib]
+name = "xiansuo_private_assistant_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+xpa-core = { path = "../crates/xpa-core" }
+xpa-native = { path = "../crates/xpa-native" }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[lints]
+workspace = true
