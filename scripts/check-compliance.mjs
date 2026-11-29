@@ -7,7 +7,8 @@
  * 2. 源码与配置零禁用符号（零 macos/linux key helper、零 image_download/shellcode、零 weflow-silk、零 Moect、零商业加密壳）；
  * 3. MIT 声明核验（保留 `crates/xpa-native/src/windows_db_key/LICENSE`）；
  * 4. 基于 `cargo metadata --format-version 1` 的全部构建依赖 SPDX 许可白名单硬校验（拦死 GPL/AGPL/LGPL/CC-BY-NC/未知许可）；
- * 5. 防隐私泄露扫描（拦截真实微信号、个人用户路径、明文私钥/令牌与生产密钥泄漏）。
+ * 5. Tauri Rust crate 与前端 `@tauri-apps/api` / `@tauri-apps/cli` 主次版本（major.minor）一致性校验；
+ * 6. 防隐私泄露扫描（拦截真实微信号、个人用户路径、明文私钥/令牌与生产密钥泄漏）。
  */
 
 import { execFileSync } from "node:child_process";
@@ -401,11 +402,15 @@ function checkRustDependencyLicenses(errors, stats) {
   }
 
   let thirdPartyChecked = 0;
+  const tauriRustVersions = new Set();
   for (const id of visited) {
     if (workspaceSet.has(id)) continue;
     const pkg = pkgById.get(id);
     if (!pkg) continue;
     thirdPartyChecked += 1;
+    if (pkg.name === "tauri") {
+      tauriRustVersions.add(pkg.version);
+    }
 
     const expr = pkg.license;
     if (!expr) {
@@ -421,11 +426,13 @@ function checkRustDependencyLicenses(errors, stats) {
     }
   }
   stats.rustBuildDepsChecked = thirdPartyChecked;
+  return [...tauriRustVersions];
 }
 
 function checkJsDirectDependencyLicenses(errors, stats) {
+  const jsVersions = new Map();
   const pkgJsonPath = path.join(REPO_ROOT, "package.json");
-  if (!fs.existsSync(pkgJsonPath)) return;
+  if (!fs.existsSync(pkgJsonPath)) return jsVersions;
   const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
   const directNames = [
     ...Object.keys(pkgJson.dependencies ?? {}),
@@ -433,13 +440,13 @@ function checkJsDirectDependencyLicenses(errors, stats) {
   ];
   const nodeModules = path.join(REPO_ROOT, "node_modules");
   if (directNames.length === 0) {
-    return;
+    return jsVersions;
   }
   if (!fs.existsSync(nodeModules)) {
     errors.push(
       "[JS_DEPS_MISSING] 检测到 package.json 声明了前端依赖，但缺少 node_modules，拒绝静默跳过前端依赖许可扫描（请先运行 pnpm install --frozen-lockfile）"
     );
-    return;
+    return jsVersions;
   }
 
   for (const name of directNames) {
@@ -451,6 +458,9 @@ function checkJsDirectDependencyLicenses(errors, stats) {
       continue;
     }
     const depPkg = JSON.parse(fs.readFileSync(depPkgPath, "utf8"));
+    if (typeof depPkg.version === "string") {
+      jsVersions.set(name, depPkg.version);
+    }
     const lic = typeof depPkg.license === "string" ? depPkg.license : depPkg.license?.type;
     stats.jsDirectDepsChecked += 1;
     if (!lic || !isSpdxAllowed(lic)) {
@@ -459,6 +469,48 @@ function checkJsDirectDependencyLicenses(errors, stats) {
       );
     }
   }
+  return jsVersions;
+}
+
+function extractMajorMinor(version) {
+  if (typeof version !== "string") return null;
+  const match = /^(\d+)\.(\d+)\./.exec(version.trim());
+  return match ? `${match[1]}.${match[2]}` : null;
+}
+
+function checkTauriVersionAlignment(errors, stats, tauriRustVersions, jsVersions) {
+  if (tauriRustVersions.length !== 1) {
+    errors.push(
+      `[TAURI_VERSION_MISMATCH] 期望工作区解析到唯一 1 个 Rust tauri crate 版本，实际为 [${tauriRustVersions.join(", ")}]`
+    );
+    return;
+  }
+  const rustVer = tauriRustVersions[0];
+  const rustMinor = extractMajorMinor(rustVer);
+  if (!rustMinor) {
+    errors.push(`[TAURI_VERSION_MISMATCH] 无法解析 Rust tauri 版本号: ${rustVer}`);
+    return;
+  }
+
+  const requiredJsPkgs = ["@tauri-apps/api", "@tauri-apps/cli"];
+  const resolvedJs = {};
+  for (const pkgName of requiredJsPkgs) {
+    const jsVer = jsVersions.get(pkgName);
+    if (!jsVer) {
+      errors.push(
+        `[TAURI_VERSION_MISMATCH] 缺少前端依赖 ${pkgName} 的已安装版本，无法与 Rust tauri@${rustVer} 核对主次版本`
+      );
+      continue;
+    }
+    resolvedJs[pkgName] = jsVer;
+    const jsMinor = extractMajorMinor(jsVer);
+    if (jsMinor !== rustMinor) {
+      errors.push(
+        `[TAURI_VERSION_MISMATCH] Rust tauri@${rustVer} (${rustMinor}) 与 ${pkgName}@${jsVer} (${jsMinor ?? "invalid"}) 主次版本不一致`
+      );
+    }
+  }
+  stats.tauriVersions = `tauri=${rustVer}, api=${resolvedJs["@tauri-apps/api"] ?? "missing"}, cli=${resolvedJs["@tauri-apps/cli"] ?? "missing"}`;
 }
 
 function main() {
@@ -468,12 +520,14 @@ function main() {
     textFilesScanned: 0,
     rustBuildDepsChecked: 0,
     jsDirectDepsChecked: 0,
+    tauriVersions: "unverified",
   };
 
   checkPathsAndContent(errors, stats);
   checkWindowsDbKeyNotice(errors);
-  checkRustDependencyLicenses(errors, stats);
-  checkJsDirectDependencyLicenses(errors, stats);
+  const tauriRustVersions = checkRustDependencyLicenses(errors, stats) ?? [];
+  const jsVersions = checkJsDirectDependencyLicenses(errors, stats);
+  checkTauriVersionAlignment(errors, stats, tauriRustVersions, jsVersions);
 
   if (errors.length > 0) {
     console.error("Compliance gate FAILED:");
@@ -487,7 +541,7 @@ function main() {
   }
 
   console.log(
-    `Compliance gate PASSED: 0 forbidden paths, 0 forbidden symbols, 0 privacy leaks, ${stats.rustBuildDepsChecked} Rust build deps verified, ${stats.jsDirectDepsChecked} JS direct deps verified, windows_db_key MIT notice intact.`
+    `Compliance gate PASSED: 0 forbidden paths, 0 forbidden symbols, 0 privacy leaks, ${stats.rustBuildDepsChecked} Rust build deps verified, ${stats.jsDirectDepsChecked} JS direct deps verified, Tauri aligned (${stats.tauriVersions}), windows_db_key MIT notice intact.`
   );
 }
 

@@ -46,6 +46,9 @@ jobs:
           pnpm run typecheck
           pnpm run build
 
+      - name: Tauri CLI version & environment check
+        run: pnpm tauri info
+
       - name: Compliance & SPDX license gate
         run: node scripts/check-compliance.mjs
 
