@@ -1,0 +1,36 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
+.pnpm-store/
+
+# Tauri build artifacts
+src-tauri/gen/schemas/
+src-tauri/target/
+
+# Local secrets, WeChat databases & keys (NEVER commit user data)
+.env
+.env.*
+*.key
+*wechat-keys*.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Local task / scratch / OS files
+.hifox-task/
+.scratch/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log

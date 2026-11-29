@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "project": "xiansuo-private-assistant",
+  "license": "MIT",
+  "upstreams": [
+    {
+      "name": "WeFlow",
+      "repo": "https://github.com/334456777/WeFlow",
+      "pinnedCommit": "a52d4a14e513f94135ca6fa7f89b70192cd4f2c4",
+      "license": "Unlicense (with MIT windows_db_key)",
+      "allowedModules": [
+        "crates/weflow-native/src/cipher_vfs.rs",
+        "crates/weflow-native/src/sqlcipher.rs",
+        "crates/weflow-native/src/db.rs",
+        "crates/weflow-native/src/msg.rs",
+        "crates/weflow-native/src/contact.rs",
+        "crates/weflow-native/src/sns.rs",
+        "crates/weflow-native/src/media.rs",
+        "crates/weflow-native/src/windows_db_key/",
+        "crates/weflow-core/src/image_keys.rs",
+        "crates/weflow-core/src/keys.rs",
+        "crates/weflow-core/src/image.rs",
+        "crates/weflow-core/src/sns.rs",
+        "crates/weflow-core/src/message/"
+      ],
+      "forbiddenPaths": [
+        "crates/weflow-native/src/macos_key_helper",
+        "crates/weflow-native/src/linux_key_helper",
+        "crates/weflow-core/src/image_download",
+        "**/macos_key_helper/**",
+        "**/linux_key_helper/**",
+        "**/image_download/**",
+        "**/shellcode.rs"
+      ],
+      "deferredForV01": [
+        "crates/weflow-silk"
+      ]
+    }
+  ],
+  "cleanRoomReferences": [
+    {
+      "name": "Moect",
+      "license": "GPL-3.0",
+      "policy": "UI/UX inspiration ONLY (4-column sidebar, light/dark frosted aesthetic, 9-grid moments preview). ZERO code, image, icon, or font copying permitted."
+    }
+  ]
+}
