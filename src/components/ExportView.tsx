@@ -67,6 +67,7 @@ export function ExportView({
   const [progress, setProgress] = useState<number>(0);
   const [openDirHint, setOpenDirHint] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
+  const progressRef = useRef<number>(0);
 
   const canExport = demoMode || currentState === "ready";
 
@@ -99,10 +100,13 @@ export function ExportView({
     };
   }, [chats, moments, selectedChatIds, selectedMomentIds]);
 
-  const resolvedOutputPath =
-    exportMode === "full"
-      ? `${targetDir.replace(/\/+$/, "")}/`
-      : `${targetDir.replace(/\/+$/, "")}/每周增量/`;
+  const normalizedTargetDir = targetDir.trim().replace(/[\\/]+$/, "");
+  const isTargetDirValid = normalizedTargetDir.length > 0;
+  const resolvedOutputPath = !isTargetDirValid
+    ? ""
+    : exportMode === "full"
+      ? `${normalizedTargetDir}/`
+      : `${normalizedTargetDir}/每周增量/`;
 
   const clearTimer = () => {
     if (timerRef.current !== null) {
@@ -119,28 +123,29 @@ export function ExportView({
   }, [onRunningChange]);
 
   const handleStartExport = () => {
-    if (summary.totalItems === 0) return;
+    if (summary.totalItems === 0 || !isTargetDirValid) return;
     clearTimer();
     setOpenDirHint(null);
+    progressRef.current = 12;
     setStatus("running");
     setProgress(12);
     onRunningChange(true);
 
     timerRef.current = window.setInterval(() => {
-      setProgress((prev) => {
-        const next = Math.min(100, prev + 22);
-        if (next >= 100) {
-          clearTimer();
-          setStatus("completed");
-          onRunningChange(false);
-        }
-        return next;
-      });
+      const next = Math.min(100, progressRef.current + 22);
+      progressRef.current = next;
+      setProgress(next);
+      if (next >= 100) {
+        clearTimer();
+        setStatus("completed");
+        onRunningChange(false);
+      }
     }, 180);
   };
 
   const handleCancelExport = () => {
     clearTimer();
+    progressRef.current = 0;
     setStatus("cancelled");
     setProgress(0);
     onRunningChange(false);
@@ -393,9 +398,15 @@ export function ExportView({
                   默认目录
                 </button>
               </div>
-              <p className="mt-1.5 text-[11px]" style={{ color: "var(--xpa-muted)" }}>
-                实际写入位置：<span className="font-mono font-semibold">{resolvedOutputPath}</span>
-              </p>
+              {isTargetDirValid ? (
+                <p className="mt-1.5 text-[11px]" style={{ color: "var(--xpa-muted)" }}>
+                  实际写入位置：<span className="font-mono font-semibold">{resolvedOutputPath}</span>
+                </p>
+              ) : (
+                <p role="alert" className="mt-1.5 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                  请填写有效的本地目标目录路径，或点击右侧「默认目录」恢复推荐目录。
+                </p>
+              )}
             </div>
           </section>
 
@@ -406,9 +417,11 @@ export function ExportView({
                 <h3 className="text-sm font-bold">执行与实时进度</h3>
                 <p className="mt-0.5 text-xs" style={{ color: "var(--xpa-muted)" }}>
                   {status === "idle" &&
-                    (summary.totalItems > 0
-                      ? "准备就绪，点击开始即可离线生成 WorkBuddy 资产包。"
-                      : "当前未勾选任何聊天记录或朋友圈，请先勾选后再导出。")}
+                    (!isTargetDirValid
+                      ? "目标目录为空，请先指定有效本地目录后再开始导出。"
+                      : summary.totalItems > 0
+                        ? "准备就绪，点击开始即可离线生成 WorkBuddy 资产包。"
+                        : "当前未勾选任何聊天记录或朋友圈，请先勾选后再导出。")}
                   {status === "running" && getStageLabel(progress)}
                   {status === "completed" && "离线资产包已导出完毕，可直接拖入 WorkBuddy 使用。"}
                   {status === "cancelled" &&
@@ -445,7 +458,7 @@ export function ExportView({
               {status !== "running" ? (
                 <button
                   type="button"
-                  disabled={summary.totalItems === 0}
+                  disabled={summary.totalItems === 0 || !isTargetDirValid}
                   onClick={handleStartExport}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-teal-600/20 transition hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-45"
                 >
@@ -531,7 +544,7 @@ export function ExportView({
                 backgroundColor: "var(--xpa-surface-subtle)",
                 borderColor: "var(--xpa-border)",
               }}
-            >{`${resolvedOutputPath}
+            >{`${resolvedOutputPath || "<请先指定目标目录>/"}
 ├── README_使用指南.md
 ├── manifest.json
 ├── 朋友圈/

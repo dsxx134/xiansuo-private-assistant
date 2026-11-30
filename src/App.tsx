@@ -16,6 +16,7 @@ import {
 } from "./lib/ipc";
 import {
   DEMO_VALID_KEY_HEX,
+  detectBrowserHostPlatform,
   evaluateLocalRuntimeState,
   parseInitialUiPreset,
 } from "./lib/demoScene";
@@ -94,7 +95,7 @@ function buildScenarioInput(params: {
 export function App() {
   const initialPreset = useMemo(() => {
     const search = typeof window !== "undefined" ? window.location.search : "";
-    return parseInitialUiPreset(search, "windows");
+    return parseInitialUiPreset(search, detectBrowserHostPlatform());
   }, []);
 
   const [darkMode, setDarkMode] = useState<boolean>(initialPreset.darkMode);
@@ -157,6 +158,9 @@ export function App() {
       const [h, caps] = await Promise.all([healthCheck(), getEngineCapabilities()]);
       setHealth(h);
       setCapabilities(caps);
+      if (!demoMode) {
+        setPlatform(h.platform === "macos" ? "macos" : "windows");
+      }
       setIpcNotice(
         `已连通本机桌面只读内核 v${h.appVersion}（${h.platform}/${h.arch} · 100% 本地只读）`
       );
@@ -238,20 +242,41 @@ export function App() {
       if (targetState === "version_gated") {
         setPlatform("windows");
         setYellowRiskAcknowledged(false);
+      } else if (targetState === "ready") {
+        setYellowRiskAcknowledged(false);
       }
       setDemoState(targetState);
     },
     []
   );
 
-  const handleChangePlatform = useCallback((nextPlatform: PlatformTarget) => {
+  const handleConfirmYellowRiskDemo = useCallback(() => {
     setDemoMode(true);
-    setPlatform(nextPlatform);
+    setPlatform("windows");
     setLastRejection(null);
-    if (nextPlatform === "macos" && demoState === "version_gated") {
-      setDemoState("env_unready");
-    }
-  }, [demoState]);
+    setDemoCustomKey(undefined);
+    setYellowRiskAcknowledged(true);
+    setDemoState("ready");
+  }, []);
+
+  const handleChangePlatform = useCallback(
+    (nextPlatform: PlatformTarget) => {
+      if (!demoMode) {
+        const liveHostPlatform: PlatformTarget =
+          health?.platform === "macos" ? "macos" : platform;
+        if (nextPlatform === liveHostPlatform) {
+          return;
+        }
+      }
+      setDemoMode(true);
+      setPlatform(nextPlatform);
+      setLastRejection(null);
+      if (nextPlatform === "macos" && demoState === "version_gated") {
+        setDemoState("env_unready");
+      }
+    },
+    [demoMode, demoState, health?.platform, platform]
+  );
 
   const handleChangeVersionSubMode = useCallback((mode: "red" | "yellow") => {
     setDemoMode(true);
@@ -384,9 +409,20 @@ export function App() {
       return demoEvaluation;
     }
     if (health) {
+      // Fail-Closed：实机 version_gated 若未明确判定为黄灯待确认，一律按红灯不可绕过拦截处理
+      let liveVersionLevel: RuntimeEvaluation["versionLevel"] = undefined;
+      if (health.state === "version_gated") {
+        const isExplicitYellow =
+          health.summary.includes("黄灯") ||
+          health.checks.some(
+            (item) => item.id === "version_gate" && item.detail.includes("黄灯")
+          );
+        liveVersionLevel = isExplicitYellow ? "yellow" : "red";
+      }
       return {
         platform: health.platform,
         state: health.state,
+        versionLevel: liveVersionLevel,
         readOnlyMode: health.readOnlyMode,
         summary: health.summary,
         nextAction: health.nextAction,
@@ -403,12 +439,21 @@ export function App() {
     });
   }, [demoEvaluation, demoMode, health, platform]);
 
+  const effectivePlatform: PlatformTarget = useMemo(() => {
+    if (demoMode) {
+      return platform;
+    }
+    return effectiveEvaluation.platform === "macos" ? "macos" : "windows";
+  }, [demoMode, effectiveEvaluation.platform, platform]);
+
+  const showAssetBadges = demoMode || effectiveEvaluation.state === "ready";
+
   const currentAccount = useMemo(
     () => ({
       ...DEMO_ACCOUNT,
-      platform,
+      platform: effectivePlatform,
     }),
-    [platform]
+    [effectivePlatform]
   );
 
   return (
@@ -425,8 +470,8 @@ export function App() {
         demoMode={demoMode}
         onToggleDemoMode={handleToggleDemoMode}
         currentState={effectiveEvaluation.state}
-        selectedChatCount={selectedChatIds.size}
-        selectedMomentCount={selectedMomentIds.size}
+        selectedChatCount={showAssetBadges ? selectedChatIds.size : 0}
+        selectedMomentCount={showAssetBadges ? selectedMomentIds.size : 0}
         exportRunning={exportRunning}
       />
 
@@ -435,7 +480,7 @@ export function App() {
           <OverviewView
             demoMode={demoMode}
             onEnableDemoMode={() => handleToggleDemoMode(true)}
-            platform={platform}
+            platform={effectivePlatform}
             onChangePlatform={handleChangePlatform}
             evaluation={effectiveEvaluation}
             capabilities={capabilities}
@@ -447,6 +492,7 @@ export function App() {
             onChangeVersionSubMode={handleChangeVersionSubMode}
             yellowRiskAcknowledged={yellowRiskAcknowledged}
             onAcknowledgeYellowRisk={setYellowRiskAcknowledged}
+            onConfirmYellowRiskDemo={handleConfirmYellowRiskDemo}
             onApplyDemoState={handleApplyDemoState}
             onValidateKeySubmit={handleValidateKeySubmit}
             onRefreshHealth={refreshHealth}

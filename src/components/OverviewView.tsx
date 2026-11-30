@@ -47,6 +47,7 @@ interface OverviewViewProps {
   onChangeVersionSubMode: (mode: "red" | "yellow") => void;
   yellowRiskAcknowledged: boolean;
   onAcknowledgeYellowRisk: (acknowledged: boolean) => void;
+  onConfirmYellowRiskDemo: () => void;
   onApplyDemoState: (state: RuntimeReadinessState) => void;
   onValidateKeySubmit: (candidateKey: string) => Promise<void>;
   onRefreshHealth: () => Promise<void>;
@@ -122,6 +123,7 @@ export function OverviewView({
   onChangeVersionSubMode,
   yellowRiskAcknowledged,
   onAcknowledgeYellowRisk,
+  onConfirmYellowRiskDemo,
   onApplyDemoState,
   onValidateKeySubmit,
   onRefreshHealth,
@@ -137,6 +139,14 @@ export function OverviewView({
 
   const meta = STATE_META[evaluation.state];
   const passedCount = evaluation.checks.filter((c) => c.passed).length;
+  // Fail-Closed：实机模式未显式返回黄灯时一律按红灯拦截渲染；演示模式遵循当前切换与评估级别
+  const effectiveVersionLevel: "red" | "yellow" = demoMode
+    ? evaluation.versionLevel === "yellow" || evaluation.versionLevel === "red"
+      ? evaluation.versionLevel
+      : versionSubMode
+    : evaluation.versionLevel === "yellow"
+      ? "yellow"
+      : "red";
 
   const handleGenerateSamplePack = () => {
     setSampleStatus("generating");
@@ -448,15 +458,22 @@ export function OverviewView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onApplyDemoState("ready")}
-                  className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:border-emerald-500/50"
+                  disabled={busy}
+                  onClick={() => {
+                    if (demoMode) {
+                      onApplyDemoState("ready");
+                    } else {
+                      void onRefreshHealth();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:border-emerald-500/50 disabled:opacity-50"
                   style={{
                     backgroundColor: "var(--xpa-surface-strong)",
                     borderColor: "var(--xpa-border)",
                   }}
                 >
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                  我已勾选，立即复检权限
+                  {demoMode ? "我已勾选，立即复检权限（演示演练）" : "我已勾选，立即复检权限"}
                 </button>
               </div>
 
@@ -518,56 +535,64 @@ export function OverviewView({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                    versionSubMode === "red"
+                    effectiveVersionLevel === "red"
                       ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
                       : "bg-amber-500/15 text-amber-800 dark:text-amber-300"
                   }`}
                 >
                   <AlertTriangle className="h-3.5 w-3.5" />
-                  {versionSubMode === "red"
-                    ? "红灯安全拦截（微信 3.9.12.15）"
-                    : "黄灯风险待确认（微信 4.2.0.1）"}
+                  {effectiveVersionLevel === "red"
+                    ? demoMode
+                      ? "红灯安全拦截（演示版本 3.9.12.15）"
+                      : "红灯安全拦截（不可绕过）"
+                    : demoMode
+                      ? "黄灯风险待确认（演示版本 4.2.0.1）"
+                      : "黄灯风险待确认"}
                 </span>
 
-                <div
-                  className="inline-flex rounded-lg border p-0.5 text-[11px]"
-                  style={{ borderColor: "var(--xpa-border)" }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onChangeVersionSubMode("yellow")}
-                    className={`rounded-md px-2 py-0.5 font-medium ${
-                      versionSubMode === "yellow"
-                        ? "bg-amber-500/20 text-amber-800 dark:text-amber-200"
-                        : "opacity-70"
-                    }`}
+                {demoMode && (
+                  <div
+                    className="inline-flex rounded-lg border p-0.5 text-[11px]"
+                    style={{ borderColor: "var(--xpa-border)" }}
                   >
-                    黄灯待确认
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onChangeVersionSubMode("red")}
-                    className={`rounded-md px-2 py-0.5 font-medium ${
-                      versionSubMode === "red"
-                        ? "bg-rose-500/20 text-rose-800 dark:text-rose-200"
-                        : "opacity-70"
-                    }`}
-                  >
-                    红灯拦截
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => onChangeVersionSubMode("yellow")}
+                      className={`rounded-md px-2 py-0.5 font-medium ${
+                        effectiveVersionLevel === "yellow"
+                          ? "bg-amber-500/20 text-amber-800 dark:text-amber-200"
+                          : "opacity-70"
+                      }`}
+                    >
+                      黄灯待确认
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeVersionSubMode("red")}
+                      className={`rounded-md px-2 py-0.5 font-medium ${
+                        effectiveVersionLevel === "red"
+                          ? "bg-rose-500/20 text-rose-800 dark:text-rose-200"
+                          : "opacity-70"
+                      }`}
+                    >
+                      红灯拦截
+                    </button>
+                  </div>
+                )}
               </div>
 
               <h3 className="mt-3 text-base font-bold">
-                {versionSubMode === "red"
-                  ? "检测到旧版微信 3.x，已主动拦截以防账号风控"
+                {effectiveVersionLevel === "red"
+                  ? demoMode
+                    ? "检测到旧版微信 3.x，已主动拦截以防账号风控"
+                    : "命中微信版本红灯安全拦截，已停止敏感读取"
                   : "检测到未实测的微信 4.x 新版本，需显式勾选风险确认"}
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--xpa-muted)" }}>
                 {evaluation.summary}
               </p>
 
-              {versionSubMode === "yellow" ? (
+              {effectiveVersionLevel === "yellow" && demoMode ? (
                 <div className="mt-4 space-y-3">
                   <label
                     className="flex cursor-pointer items-start gap-2.5 rounded-xl border p-3.5 text-xs"
@@ -594,16 +619,52 @@ export function OverviewView({
                   <button
                     type="button"
                     disabled={!yellowRiskAcknowledged}
-                    onClick={() => onApplyDemoState("ready")}
+                    onClick={onConfirmYellowRiskDemo}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     确认风险并放行只读连接
                     <ArrowRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
+              ) : effectiveVersionLevel === "yellow" ? (
+                <div className="mt-4 space-y-3">
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200">
+                    检测到未实测的微信 4.x 版本，当前已暂停自动读取；确认版本状态后可点击「重新自检」，或使用已保存的本地只读密钥离线打开。
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void onRefreshHealth()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:border-teal-500/40 disabled:opacity-50"
+                    style={{
+                      backgroundColor: "var(--xpa-surface-strong)",
+                      borderColor: "var(--xpa-border)",
+                    }}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+                    重新检测版本状态
+                  </button>
+                </div>
               ) : (
-                <div className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-800 dark:text-rose-200">
-                  红灯拦截不可强行绕过。请先升级到官方微信 4.0.x 绿灯区间版本，或使用已保存的本地只读密钥离线打开历史库。
+                <div className="mt-4 space-y-3">
+                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-800 dark:text-rose-200">
+                    红灯拦截不可强行绕过。请先确认安装并登录官方微信 4.0.x 绿灯区间版本后重新自检，或改用已保存的本地只读密钥离线打开历史库。
+                  </div>
+                  {!demoMode && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void onRefreshHealth()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:border-teal-500/40 disabled:opacity-50"
+                      style={{
+                        backgroundColor: "var(--xpa-surface-strong)",
+                        borderColor: "var(--xpa-border)",
+                      }}
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+                      升级后重新检测
+                    </button>
+                  )}
                 </div>
               )}
             </section>
@@ -678,182 +739,200 @@ export function OverviewView({
           )}
 
           {evaluation.state === "ready" && (
-            <>
-              <section
-                aria-label="已连账号与私域资产概览"
-                className="xpa-glass-strong rounded-2xl p-5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-teal-500 to-emerald-600 text-sm font-bold text-white shadow-md shadow-teal-600/20">
-                      致远
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-base font-bold">{account.displayName}</h3>
+            <section
+              aria-label="已连账号与私域资产概览"
+              className="xpa-glass-strong rounded-2xl p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-teal-500 to-emerald-600 text-sm font-bold text-white shadow-md shadow-teal-600/20">
+                    致远
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-bold">{account.displayName}</h3>
+                      {platform === "macos" ? (
                         <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                          {platform === "windows"
-                            ? `微信 ${account.wechatVersion} · 绿灯安全`
-                            : "macOS 完全磁盘权限已通过"}
+                          macOS 完全磁盘权限已通过
                         </span>
-                      </div>
-                      <p className="mt-0.5 text-xs" style={{ color: "var(--xpa-muted)" }}>
-                        {account.dataDirHint} · {account.lastSyncedLabel}
-                      </p>
+                      ) : evaluation.versionLevel === "yellow" ? (
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                          微信 4.2.0.1 · 黄灯已确认
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          微信 {account.wechatVersion} · 绿灯安全
+                        </span>
+                      )}
                     </div>
+                    <p className="mt-0.5 text-xs" style={{ color: "var(--xpa-muted)" }}>
+                      {account.dataDirHint} · {account.lastSyncedLabel}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div
+                  className="rounded-xl border p-3"
+                  style={{
+                    backgroundColor: "var(--xpa-surface-subtle)",
+                    borderColor: "var(--xpa-border)",
+                  }}
+                >
+                  <div className="text-[11px]" style={{ color: "var(--xpa-muted)" }}>
+                    单聊好友
+                  </div>
+                  <div className="mt-1 text-xl font-bold tabular-nums">{account.totalContacts}</div>
+                  <div className="mt-0.5 text-[11px] text-teal-700 dark:text-teal-300">
+                    已选导出 {selectedChatCount} 个
                   </div>
                 </div>
 
-                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  <div
-                    className="rounded-xl border p-3"
-                    style={{
-                      backgroundColor: "var(--xpa-surface-subtle)",
-                      borderColor: "var(--xpa-border)",
-                    }}
-                  >
-                    <div className="text-[11px]" style={{ color: "var(--xpa-muted)" }}>
-                      单聊好友
-                    </div>
-                    <div className="mt-1 text-xl font-bold tabular-nums">{account.totalContacts}</div>
-                    <div className="mt-0.5 text-[11px] text-teal-700 dark:text-teal-300">
-                      已选导出 {selectedChatCount} 个
-                    </div>
+                <div
+                  className="rounded-xl border p-3"
+                  style={{
+                    backgroundColor: "var(--xpa-surface-subtle)",
+                    borderColor: "var(--xpa-border)",
+                  }}
+                >
+                  <div className="text-[11px]" style={{ color: "var(--xpa-muted)" }}>
+                    我的朋友圈
                   </div>
-
-                  <div
-                    className="rounded-xl border p-3"
-                    style={{
-                      backgroundColor: "var(--xpa-surface-subtle)",
-                      borderColor: "var(--xpa-border)",
-                    }}
-                  >
-                    <div className="text-[11px]" style={{ color: "var(--xpa-muted)" }}>
-                      我的朋友圈
-                    </div>
-                    <div className="mt-1 text-xl font-bold tabular-nums">
-                      {account.myMomentsCount}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-teal-700 dark:text-teal-300">
-                      已选导出 {selectedMomentCount} 条
-                    </div>
+                  <div className="mt-1 text-xl font-bold tabular-nums">
+                    {account.myMomentsCount}
                   </div>
-
-                  <div
-                    className="rounded-xl border p-3"
-                    style={{
-                      backgroundColor: "var(--xpa-surface-subtle)",
-                      borderColor: "var(--xpa-border)",
-                    }}
-                  >
-                    <div className="text-[11px]" style={{ color: "var(--xpa-muted)" }}>
-                      可读对话消息
-                    </div>
-                    <div className="mt-1 text-xl font-bold tabular-nums">
-                      {account.totalMessages.toLocaleString()}
-                    </div>
-                    <div className="mt-0.5 text-[11px]" style={{ color: "var(--xpa-muted)" }}>
-                      含 {account.totalGroups} 个群聊
-                    </div>
-                  </div>
-
-                  <div
-                    className="rounded-xl border p-3"
-                    style={{
-                      backgroundColor: "var(--xpa-surface-subtle)",
-                      borderColor: "var(--xpa-border)",
-                    }}
-                  >
-                    <div className="text-[11px]" style={{ color: "var(--xpa-muted)" }}>
-                      全部动态库
-                    </div>
-                    <div className="mt-1 text-xl font-bold tabular-nums">{account.totalMoments}</div>
-                    <div className="mt-0.5 text-[11px]" style={{ color: "var(--xpa-muted)" }}>
-                      支持九宫格原图
-                    </div>
+                  <div className="mt-0.5 text-[11px] text-teal-700 dark:text-teal-300">
+                    已选导出 {selectedMomentCount} 条
                   </div>
                 </div>
 
-                <div className="mt-4 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onNavigate("moments")}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm shadow-teal-600/20 transition hover:bg-teal-700"
-                  >
-                    浏览朋友圈九宫格
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate("chats")}
-                    className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:border-teal-500/40"
-                    style={{
-                      backgroundColor: "var(--xpa-surface-strong)",
-                      borderColor: "var(--xpa-border)",
-                    }}
-                  >
-                    筛选单聊对象
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate("export")}
-                    className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:border-teal-500/40"
-                    style={{
-                      backgroundColor: "var(--xpa-surface-strong)",
-                      borderColor: "var(--xpa-border)",
-                    }}
-                  >
-                    一键导出 WorkBuddy 包
-                  </button>
-                </div>
-              </section>
-
-              {/* 10 分钟脱敏样例体验包卡片 */}
-              <section className="xpa-glass rounded-2xl p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-teal-500/12 text-teal-600 dark:text-teal-400">
-                      <PackageCheck className="h-5 w-5" />
-                    </div>
-                    <div>
-                      <h4 className="text-sm font-semibold">新手尝鲜：一键生成「10 分钟脱敏样例体验包」</h4>
-                      <p className="mt-0.5 text-xs" style={{ color: "var(--xpa-muted)" }}>
-                        暂不连接真实微信也能立刻产出标准 WorkBuddy 五目录样例，直接照着训练营手册跑通 AI 分身与素材库。
-                      </p>
-                    </div>
+                <div
+                  className="rounded-xl border p-3"
+                  style={{
+                    backgroundColor: "var(--xpa-surface-subtle)",
+                    borderColor: "var(--xpa-border)",
+                  }}
+                >
+                  <div className="text-[11px]" style={{ color: "var(--xpa-muted)" }}>
+                    可读对话消息
                   </div>
-                  <button
-                    type="button"
-                    disabled={sampleStatus === "generating"}
-                    onClick={handleGenerateSamplePack}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-teal-500/40 bg-teal-500/10 px-3.5 py-2 text-xs font-semibold text-teal-700 transition hover:bg-teal-500/20 dark:text-teal-300"
-                  >
-                    <FolderCheck className="h-3.5 w-3.5" />
-                    {sampleStatus === "generating"
-                      ? "正在生成样例目录…"
-                      : sampleStatus === "done"
-                        ? "重新生成样例包"
-                        : "生成 10 分钟样例包"}
-                  </button>
+                  <div className="mt-1 text-xl font-bold tabular-nums">
+                    {account.totalMessages.toLocaleString()}
+                  </div>
+                  <div className="mt-0.5 text-[11px]" style={{ color: "var(--xpa-muted)" }}>
+                    含 {account.totalGroups} 个群聊
+                  </div>
                 </div>
 
-                {sampleStatus === "done" && (
-                  <div className="mt-3 flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200">
-                    <span>
-                      已生成脱敏样例体验包：`~/我的AI私域系统/01_原始微信资产/样例体验包/`（含 3 组精选单聊与 2 篇九宫格朋友圈 Markdown）。
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onNavigate("export")}
-                      className="ml-3 shrink-0 font-semibold underline underline-offset-2"
-                    >
-                      查看目录结构
-                    </button>
+                <div
+                  className="rounded-xl border p-3"
+                  style={{
+                    backgroundColor: "var(--xpa-surface-subtle)",
+                    borderColor: "var(--xpa-border)",
+                  }}
+                >
+                  <div className="text-[11px]" style={{ color: "var(--xpa-muted)" }}>
+                    全部动态库
                   </div>
-                )}
-              </section>
-            </>
+                  <div className="mt-1 text-xl font-bold tabular-nums">{account.totalMoments}</div>
+                  <div className="mt-0.5 text-[11px]" style={{ color: "var(--xpa-muted)" }}>
+                    支持九宫格原图
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigate("moments")}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm shadow-teal-600/20 transition hover:bg-teal-700"
+                >
+                  浏览朋友圈九宫格
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate("chats")}
+                  className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:border-teal-500/40"
+                  style={{
+                    backgroundColor: "var(--xpa-surface-strong)",
+                    borderColor: "var(--xpa-border)",
+                  }}
+                >
+                  筛选单聊对象
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate("export")}
+                  className="inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:border-teal-500/40"
+                  style={{
+                    backgroundColor: "var(--xpa-surface-strong)",
+                    borderColor: "var(--xpa-border)",
+                  }}
+                >
+                  一键导出 WorkBuddy 包
+                </button>
+              </div>
+            </section>
           )}
+
+          {/* 10 分钟脱敏样例体验包卡片：全部 4 态下均对新手直接可见（含未连接微信场景） */}
+          <section
+            aria-label="10 分钟脱敏样例体验包"
+            className="xpa-glass rounded-2xl p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-teal-500/12 text-teal-600 dark:text-teal-400">
+                  <PackageCheck className="h-5 w-5" />
+                </div>
+                <div>
+                  <h4 className="text-sm font-semibold">新手尝鲜：一键生成「10 分钟脱敏样例体验包」</h4>
+                  <p className="mt-0.5 text-xs" style={{ color: "var(--xpa-muted)" }}>
+                    暂不连接真实微信也能立刻演练标准 WorkBuddy 五目录样例，直接照着训练营手册体验 AI 分身与素材库流程。
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={sampleStatus === "generating"}
+                onClick={handleGenerateSamplePack}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-teal-500/40 bg-teal-500/10 px-3.5 py-2 text-xs font-semibold text-teal-700 transition hover:bg-teal-500/20 dark:text-teal-300"
+              >
+                <FolderCheck className="h-3.5 w-3.5" />
+                {sampleStatus === "generating"
+                  ? "正在生成样例目录…"
+                  : sampleStatus === "done"
+                    ? "重新生成样例包"
+                    : "生成 10 分钟样例包"}
+              </button>
+            </div>
+
+            {sampleStatus === "done" && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+                <span className="leading-relaxed">
+                  已准备好脱敏样例目录预览：
+                  <code className="mx-1 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[11px]">
+                    ~/我的AI私域系统/01_原始微信资产/样例体验包/
+                  </code>
+                  （当前为前端界面演练预览，真实本地写盘将在切片 5 导出引擎接入）。
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!demoMode) {
+                      onEnableDemoMode();
+                    }
+                    onNavigate("export");
+                  }}
+                  className="shrink-0 font-semibold underline underline-offset-2"
+                >
+                  {demoMode ? "查看五目录结构" : "进入演示查看五目录"}
+                </button>
+              </div>
+            )}
+          </section>
         </div>
 
         {/* 右侧体检明细栏（5列）：红黄绿体检项 + 合规能力宣言 */}

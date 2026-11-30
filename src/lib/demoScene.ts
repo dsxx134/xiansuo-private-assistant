@@ -20,6 +20,17 @@ export const DEMO_VALID_KEY_HEX =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /**
+ * 依据浏览器 / WebView 宿主标识推断初始系统平台（真实运行态下随后由 Rust `health_check().platform` 覆盖为权威值）。
+ */
+export function detectBrowserHostPlatform(): PlatformTarget {
+  if (typeof navigator === "undefined") {
+    return "windows";
+  }
+  const ua = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
+  return /mac/i.test(ua) ? "macos" : "windows";
+}
+
+/**
  * 解析可选的演示视图查询参数（仅用于双端零依赖预览与脱敏截图场景，绝不绕过任何后端校验门禁）。
  */
 export function parseInitialUiPreset(

@@ -71,13 +71,15 @@ export function ChatsView({
   }, [kindFilter, searchQuery, sessions]);
 
   const activeSession = useMemo(() => {
+    if (filteredSessions.length === 0) {
+      return null;
+    }
     return (
       filteredSessions.find((s) => s.id === activeSessionId) ??
       filteredSessions[0] ??
-      sessions[0] ??
       null
     );
-  }, [activeSessionId, filteredSessions, sessions]);
+  }, [activeSessionId, filteredSessions]);
 
   if (!canBrowse) {
     return (
