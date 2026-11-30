@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import * as Separator from "@radix-ui/react-separator";
 import * as Tabs from "@radix-ui/react-tabs";
+import { MacAccessWizard } from "./components/MacAccessWizard";
 import {
   type CommandError,
   type EngineCapabilities,
   type HealthCheckResponse,
   type RuntimeReadinessState,
+  type SnsPreviewResponse,
   getEngineCapabilities,
   healthCheck,
   isCommandError,
   isTauriRuntime,
+  loadSnsMomentsPreview,
   validateSessionRequest,
 } from "./lib/ipc";
 
@@ -56,6 +59,12 @@ export function App() {
   const [ipcNotice, setIpcNotice] = useState<string>("正在连接桌面宿主内核…");
   const [lastRejection, setLastRejection] = useState<CommandError | null>(null);
   const [busy, setBusy] = useState(false);
+  const [macKeyReady, setMacKeyReady] = useState(false);
+  const [activeAccountDir, setActiveAccountDir] = useState<string | null>(null);
+  const [snsPreview, setSnsPreview] = useState<SnsPreviewResponse | null>(null);
+  const [snsLoading, setSnsLoading] = useState(false);
+  const [snsError, setSnsError] = useState<CommandError | null>(null);
+  const [allowCloudFallback, setAllowCloudFallback] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
@@ -115,7 +124,52 @@ export function App() {
     }
   }, []);
 
-  const currentState: RuntimeReadinessState = health?.state ?? "env_unready";
+  const handleMacReadyChange = useCallback((ready: boolean, accountDirName: string | null) => {
+    setMacKeyReady(ready);
+    setActiveAccountDir(accountDirName);
+  }, []);
+
+  const handleLoadMomentsPreview = useCallback(async () => {
+    setSnsError(null);
+    if (!isTauriRuntime()) {
+      setSnsError({
+        code: "ENV_UNREADY",
+        state: "env_unready",
+        message: "纯浏览器预览模式无法只读连接本机微信数据库，请在桌面端窗口加载。",
+        recoverable: true,
+        nextAction: "通过桌面应用完成权限体检与密钥导入后加载朋友圈。",
+      });
+      return;
+    }
+    setSnsLoading(true);
+    try {
+      const res = await loadSnsMomentsPreview({
+        accountDirName: activeAccountDir,
+        limit: 12,
+        offset: 0,
+        allowCloudFallback,
+      });
+      setSnsPreview(res);
+    } catch (err) {
+      if (isCommandError(err)) {
+        setSnsError(err);
+      } else {
+        setSnsError({
+          code: "SNS_LOAD_FAILED",
+          state: "env_unready",
+          message: `朋友圈只读加载失败：${String(err)}`,
+          recoverable: true,
+          nextAction: "请检查磁盘权限与本地密钥状态后重试。",
+        });
+      }
+    } finally {
+      setSnsLoading(false);
+    }
+  }, [activeAccountDir, allowCloudFallback]);
+
+  const currentState: RuntimeReadinessState = macKeyReady
+    ? "ready"
+    : (health?.state ?? "env_unready");
   const badge = STATE_LABELS[currentState];
 
   return (
@@ -269,6 +323,11 @@ export function App() {
             </div>
           </section>
 
+          <MacAccessWizard
+            platform={health?.platform ?? "macos"}
+            onReadyChange={handleMacReadyChange}
+          />
+
           {capabilities && (
             <section
               className="rounded-2xl border p-5 backdrop-blur-md"
@@ -282,6 +341,13 @@ export function App() {
                 <li>按页内存只读 SQLCipher：{capabilities.readOnlySqlcipher ? "已启用" : "未启用"}</li>
                 <li>纯硬盘缓存图片密钥推导：{capabilities.pureDiskImageKeys ? "已启用" : "未启用"}</li>
                 <li>零常驻微信进程注入：{capabilities.zeroProcessInjection ? "已物理剔除" : "未确认"}</li>
+                <li>
+                  macOS Keychain 加密存钥：{capabilities.macosKeychainSupported ? "本机可用" : "非当前平台"}
+                </li>
+                <li>
+                  朋友圈双通道原图与残影去重：
+                  {capabilities.snsDualChannelMediaSupported ? "已启用" : "未启用"}
+                </li>
                 <li>
                   Windows x64 一次取钥模块：{capabilities.windowsDbKeySupported ? "本机可用" : "非当前平台"}
                 </li>
@@ -318,7 +384,7 @@ export function App() {
           </div>
         </Tabs.Content>
 
-        <Tabs.Content value="moments" className="mx-auto max-w-4xl outline-none">
+        <Tabs.Content value="moments" className="mx-auto max-w-4xl space-y-4 outline-none">
           <div
             className="rounded-2xl border p-6"
             style={{
@@ -326,10 +392,96 @@ export function App() {
               borderColor: "var(--xpa-border)",
             }}
           >
-            <h2 className="text-lg font-semibold">朋友圈九宫格（切片 1 占位框架）</h2>
-            <p className="mt-2 text-sm" style={{ color: "var(--xpa-muted)" }}>
-              底层朋友圈 XML 解析与纯硬盘图片解密核心已迁入就绪，双通道原图与九宫格浏览将在切片 3 / 切片 4 落地。
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-semibold">朋友圈双通道原图只读预览（切片 3 已接通）</h2>
+                <p className="mt-1 text-xs" style={{ color: "var(--xpa-muted)" }}>
+                  优先按 md5(tl_id_media_id_mt) 顺序（2 → 6 → 1）读取本地 Sns/Img 缓存原图，自动过滤已删重发残影；缺失项诚实标注。
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                <label className="inline-flex items-center gap-1.5 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={allowCloudFallback}
+                    onChange={(e) => setAllowCloudFallback(e.target.checked)}
+                  />
+                  无本地缓存时允许云端兜底
+                </label>
+                <button
+                  type="button"
+                  disabled={snsLoading}
+                  onClick={() => void handleLoadMomentsPreview()}
+                  className="rounded-xl bg-teal-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                >
+                  {snsLoading ? "只读加载中…" : "加载朋友圈只读预览"}
+                </button>
+              </div>
+            </div>
+
+            {snsError && (
+              <div
+                className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300"
+                role="alert"
+              >
+                <div className="font-semibold">
+                  {snsError.code}（{snsError.state}）
+                </div>
+                <p className="mt-1">{snsError.message}</p>
+                <p className="mt-1 opacity-85">下一步：{snsError.nextAction}</p>
+              </div>
+            )}
+
+            {snsPreview && (
+              <div className="mt-4 space-y-4">
+                <div className="flex flex-wrap gap-3 text-xs" style={{ color: "var(--xpa-muted)" }}>
+                  <span>本次加载：{snsPreview.totalReturned} 条</span>
+                  <span>已过滤已删重发残影：{snsPreview.filteredGhostCount} 条</span>
+                  <span>
+                    动态图片密钥：{snsPreview.imageKeysDerived ? "纯硬盘推导成功" : "未检测到 kvcomm 样本"}
+                  </span>
+                </div>
+                {snsPreview.posts.map((post) => (
+                  <article
+                    key={post.tid}
+                    className="rounded-xl border p-4"
+                    style={{ borderColor: "var(--xpa-border)" }}
+                  >
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold">{post.nickname}</span>
+                      <span className="font-mono opacity-65">tid: {post.tid}</span>
+                    </div>
+                    {post.contentDesc && (
+                      <p className="mt-2 whitespace-pre-wrap text-sm">{post.contentDesc}</p>
+                    )}
+                    {post.media.length > 0 && (
+                      <div className="mt-3 grid grid-cols-3 gap-2">
+                        {post.media.map((m, idx) => (
+                          <div
+                            key={`${post.tid}-${m.mediaId ?? idx}`}
+                            className="overflow-hidden rounded-lg border p-2 text-[11px]"
+                            style={{ borderColor: "var(--xpa-border)" }}
+                          >
+                            {m.available && m.dataUrl ? (
+                              <img
+                                src={m.dataUrl}
+                                alt={m.statusLabel}
+                                className="h-28 w-full rounded object-cover"
+                              />
+                            ) : (
+                              <div className="flex h-28 items-center justify-center rounded bg-slate-500/10 px-2 text-center opacity-80">
+                                {m.statusLabel}
+                              </div>
+                            )}
+                            <div className="mt-1 truncate opacity-75">{m.statusLabel}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
           </div>
         </Tabs.Content>
 

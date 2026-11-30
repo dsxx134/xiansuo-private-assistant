@@ -470,6 +470,7 @@ pub fn enrich_post(post: xpa_native::sns::SnsPost, contact: Option<&CachedContac
                 proxy_thumb_url: None,
             });
             SnsMedia {
+                id: m.id,
                 url: fix_sns_url(&m.url, m.token.as_deref(), is_video_post),
                 thumb: fix_sns_url(&m.thumb, m.token.as_deref(), false),
                 md5: m.md5,

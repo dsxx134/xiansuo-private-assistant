@@ -115,6 +115,8 @@ fn attr(attrs: &str, name: &str) -> Option<String> {
 /// 动态中的一张图片或一段视频（`<media>`），或者实况照片会动的部分（`<livePhoto>`），各字段是 XML 中的原值。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SnsMedia {
+    /// `<id>` 的文字：微信给该媒体条目的 ID（用于本地 `Sns/Img/` 缓存索引 `md5("{tl_id}_{media_id}_{mt}")`）。
+    pub id: Option<String>,
     /// `<url>` 的文字：图片或视频的地址。
     pub url: String,
     /// `<thumb>` 的文字：缩略图的地址。
@@ -140,6 +142,7 @@ impl SnsMedia {
         );
         let pick = |name: &str| attr(&url_attrs, name).or_else(|| attr(&thumb_attrs, name));
         Self {
+            id: tag_text(frag, "id").filter(|s| !s.is_empty()),
             url: tag_text(frag, "url").unwrap_or_default(),
             thumb: tag_text(frag, "thumb").unwrap_or_default(),
             token: pick("token"),
@@ -266,13 +269,83 @@ fn top(counts: HashMap<String, i64>, n: usize) -> Value {
     )
 }
 
+/// `SnsTimeLine` 中单条动态的原始行：`(tid, user_name, xml)`。
+pub type SnsRawRow = (i64, String, String);
+
 impl Account {
     fn sns_db(&self) -> std::path::PathBuf {
         self.db_path("sns/sns.db")
     }
 
-    /// 每条动态的 `(tid, username, xml)`（`usernames` 不为空时只取这些用户的），开销小：每条动态只读一行。
-    fn sns_rows(&self, usernames: &[String]) -> Result<Vec<(i64, String, String)>> {
+    /// 读取 `SnsUserTimeLineBreakFlagV2` 表中记录的已删重发残影 `tid`（无符号 64 位雪花 ID）。
+    ///
+    /// 若数据库不含该表则返回空集合，保持向后兼容。
+    ///
+    /// # Errors
+    ///
+    /// 无法打开或查询 `sns/sns.db` 时返回错误。
+    pub fn sns_break_flag_tids(&self) -> Result<BTreeSet<u64>> {
+        let exists = self.query(
+            &self.sns_db(),
+            "select name from sqlite_master where type = 'table' and name = 'SnsUserTimeLineBreakFlagV2'",
+            &[],
+        )?;
+        if exists.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let cols = self.query(
+            &self.sns_db(),
+            "pragma table_info(SnsUserTimeLineBreakFlagV2)",
+            &[],
+        )?;
+        let tid_col = cols
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .find(|name| {
+                name.eq_ignore_ascii_case("tid")
+                    || name.eq_ignore_ascii_case("sns_id")
+                    || name.eq_ignore_ascii_case("id")
+            });
+        let Some(tid_col) = tid_col else {
+            return Ok(BTreeSet::new());
+        };
+        let sql = format!("select \"{tid_col}\" as tid_val from SnsUserTimeLineBreakFlagV2");
+        let rows = self.query(&self.sns_db(), &sql, &[])?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            match &row["tid_val"] {
+                Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        out.insert(u);
+                    } else if let Some(i) = n.as_i64() {
+                        out.insert(i.cast_unsigned());
+                    }
+                }
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(u) = trimmed.parse::<u64>() {
+                        out.insert(u);
+                    } else if let Ok(i) = trimmed.parse::<i64>() {
+                        out.insert(i.cast_unsigned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// 每条动态的 `(tid, username, xml)`（自动过滤 `SnsUserTimeLineBreakFlagV2` 中的已删重发残影 `tid`），
+    /// 同时返回被过滤掉的残影条数。
+    ///
+    /// # Errors
+    ///
+    /// 无法打开或查询 `sns/sns.db` 时返回错误。
+    pub fn sns_rows_with_dedup(
+        &self,
+        usernames: &[String],
+    ) -> Result<(Vec<SnsRawRow>, usize)> {
+        let break_tids = self.sns_break_flag_tids()?;
         let rows = if usernames.is_empty() {
             self.query(
                 &self.sns_db(),
@@ -290,26 +363,34 @@ impl Account {
                 .collect();
             self.query(&self.sns_db(), &sql, &params)?
         };
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                (
-                    r["tid"].as_i64().unwrap_or(0),
-                    r["user_name"].as_str().unwrap_or("").to_string(),
-                    r["content"].as_str().unwrap_or("").to_string(),
-                )
-            })
-            .collect())
+        let mut kept = Vec::with_capacity(rows.len());
+        let mut filtered_ghosts = 0usize;
+        for r in rows {
+            let tid = r["tid"].as_i64().unwrap_or(0);
+            if break_tids.contains(&tid.cast_unsigned()) {
+                filtered_ghosts += 1;
+                continue;
+            }
+            kept.push((
+                tid,
+                r["user_name"].as_str().unwrap_or("").to_string(),
+                r["content"].as_str().unwrap_or("").to_string(),
+            ));
+        }
+        Ok((kept, filtered_ghosts))
     }
 
-    /// 最新在前的一页动态：跳过 `offset` 条，最多取 `limit` 条（不大于 0 时取全部）。
-    /// `usernames` 不为空时只取这些用户的动态，`keyword` 匹配动态的文字（不区分大小写），
-    /// `start`、`end` 为秒（`0` 表示不限）。
+    /// 每条动态的 `(tid, username, xml)`（`usernames` 不为空时只取这些用户的），开销小：每条动态只读一行。
+    fn sns_rows(&self, usernames: &[String]) -> Result<Vec<(i64, String, String)>> {
+        self.sns_rows_with_dedup(usernames).map(|(rows, _)| rows)
+    }
+
+    /// 最新在前的一页动态（同时返回过滤的 `SnsUserTimeLineBreakFlagV2` 残影数量）。
     ///
     /// # Errors
     ///
     /// 无法读取 `sns.db`（打开、解密或查询失败）。
-    pub fn sns_timeline(
+    pub fn sns_timeline_with_dedup_stats(
         &self,
         limit: i32,
         offset: i32,
@@ -317,13 +398,13 @@ impl Account {
         keyword: Option<&str>,
         start: i64,
         end: i64,
-    ) -> Result<Vec<SnsPost>> {
+    ) -> Result<(Vec<SnsPost>, usize)> {
         let needle = keyword
             .map(|k| k.trim().to_lowercase())
             .filter(|k| !k.is_empty());
+        let (rows, filtered_ghosts) = self.sns_rows_with_dedup(usernames)?;
         // 每条动态只取时间和文字，用来筛选和排序；只有这一页的动态才完整解析
-        let mut posts: Vec<(i64, u64, String, String)> = self
-            .sns_rows(usernames)?
+        let mut posts: Vec<(i64, u64, String, String)> = rows
             .into_iter()
             .map(|(tid, user, xml)| (post_time(&xml), tid.cast_unsigned(), user, xml))
             .filter(|(t, _, _, xml)| {
@@ -342,12 +423,33 @@ impl Account {
             .into_iter()
             .skip(usize::try_from(offset).unwrap_or(0))
             .map(|(_, tid, user, xml)| parse_post(tid.cast_signed(), &user, &xml));
-        Ok(if limit > 0 {
+        let page = if limit > 0 {
             it.take(usize::try_from(limit).unwrap_or(usize::MAX))
                 .collect()
         } else {
             it.collect()
-        })
+        };
+        Ok((page, filtered_ghosts))
+    }
+
+    /// 最新在前的一页动态：跳过 `offset` 条，最多取 `limit` 条（不大于 0 时取全部）。
+    /// `usernames` 不为空时只取这些用户的动态，`keyword` 匹配动态的文字（不区分大小写），
+    /// `start`、`end` 为秒（`0` 表示不限）。
+    ///
+    /// # Errors
+    ///
+    /// 无法读取 `sns.db`（打开、解密或查询失败）。
+    pub fn sns_timeline(
+        &self,
+        limit: i32,
+        offset: i32,
+        usernames: &[String],
+        keyword: Option<&str>,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<SnsPost>> {
+        self.sns_timeline_with_dedup_stats(limit, offset, usernames, keyword, start, end)
+            .map(|(posts, _)| posts)
     }
 
     /// 发过动态的用户名（不重复），最近发过的在前。
@@ -712,5 +814,64 @@ mod fixture_tests {
             narrow["topLiked"],
             json!([{"username": "wxid_carol", "count": 1}])
         );
+    }
+
+    #[test]
+    fn filters_deleted_repost_ghost_tids_from_break_flag_v2() {
+        let root = TestDir::new("xpa-sns-break-flag-v2");
+        let f = Fixture::new(&root, "wxid_test_0001");
+        let ghost_neg_tid = -4_000_000_000_000_000_001i64;
+        f.sns_db_with_break_flags(
+            &[
+                crate::fixture::SnsPostSpec {
+                    tid: 1001,
+                    user: "wxid_me",
+                    create_time: T0,
+                    desc: "deleted ghost post",
+                    kind: 1,
+                    media: 1,
+                    likes: &[],
+                    extra: "",
+                },
+                crate::fixture::SnsPostSpec {
+                    tid: 1002,
+                    user: "wxid_me",
+                    create_time: T0 + 10,
+                    desc: "reposted real post",
+                    kind: 1,
+                    media: 2,
+                    likes: &[],
+                    extra: "",
+                },
+                crate::fixture::SnsPostSpec {
+                    tid: ghost_neg_tid,
+                    user: "wxid_bob",
+                    create_time: T0 + 20,
+                    desc: "negative snowflake ghost",
+                    kind: 1,
+                    media: 1,
+                    likes: &[],
+                    extra: "",
+                },
+            ],
+            &[("wxid_me", 1001), ("wxid_bob", ghost_neg_tid)],
+        );
+        let acct = Account::new(f.db_storage(), &f.key_hex())
+            .unwrap()
+            .with_my_wxid(Some("wxid_me".into()));
+
+        let break_tids = acct.sns_break_flag_tids().unwrap();
+        assert_eq!(break_tids.len(), 2);
+        assert!(break_tids.contains(&1001u64));
+        assert!(break_tids.contains(&ghost_neg_tid.cast_unsigned()));
+
+        let (posts, filtered_count) = acct
+            .sns_timeline_with_dedup_stats(0, 0, &[], None, 0, 0)
+            .unwrap();
+        assert_eq!(filtered_count, 2);
+        assert_eq!(descs(&posts), ["reposted real post"]);
+        assert_eq!(posts[0].media.len(), 2);
+        assert_eq!(posts[0].media[0].id.as_deref(), Some("1"));
+        assert_eq!(posts[0].media[1].id.as_deref(), Some("2"));
     }
 }

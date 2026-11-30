@@ -47,6 +47,20 @@ struct Cache {
     tick: u64,
 }
 
+/// 将相对数据库路径归一化为小写 `/` 分隔形式（如 `sns\sns.db` / `./db_storage/sns/sns.db` → `sns/sns.db`）。
+pub fn normalize_db_rel_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    let s = s.trim_start_matches('/');
+    let lower = s.to_ascii_lowercase();
+    lower
+        .strip_prefix("db_storage/")
+        .unwrap_or(&lower)
+        .to_string()
+}
+
 /// 两个 ID 是否属于同一个账号（忽略首尾空白和大小写）：相等，或者其中一个是另一个加上 `_` 和 4 个字符的目录后缀。
 pub fn same_identity(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
@@ -83,6 +97,8 @@ fn shared_cache() -> Arc<Mutex<Cache>> {
 pub struct Account {
     db_storage: PathBuf,
     raw_key: [u8; 32],
+    /// 按相对路径（小写、`/` 分隔，如 `sns/sns.db`）指定的分库密钥，优先于 `raw_key`。
+    db_keys: HashMap<String, [u8; 32]>,
     cache: Arc<Mutex<Cache>>,
     /// 账号所有者的身份（wxid，可以带账号目录的后缀 `_xxxx`），用来判断哪些消息是用户自己发的。
     my_wxid: Option<String>,
@@ -170,11 +186,86 @@ impl Account {
         Ok(Self {
             db_storage,
             raw_key: sqlcipher::parse_key(hex_key)?,
+            db_keys: HashMap::new(),
             cache: shared_cache(),
             my_wxid: None,
             cursors: Mutex::default(),
             read_connections: std::sync::atomic::AtomicUsize::new(1),
             stale_reruns: Default::default(),
+        })
+    }
+
+    /// 使用可选主密钥与按库映射的原始 32 字节密钥集合打开账号（支持 `wechat-keys.json` 分库密钥）。
+    ///
+    /// # Errors
+    ///
+    /// `db_storage` 不是目录，或同时未提供主密钥与任何分库密钥时返回错误。
+    pub fn from_db_keys(
+        db_storage: impl Into<PathBuf>,
+        default_key: Option<[u8; 32]>,
+        db_keys: HashMap<String, [u8; 32]>,
+    ) -> Result<Self> {
+        let db_storage = db_storage.into();
+        if !db_storage.is_dir() {
+            return Err(anyhow!("db_storage not found: {}", db_storage.display()));
+        }
+        let normalized: HashMap<String, [u8; 32]> = db_keys
+            .into_iter()
+            .map(|(k, v)| (normalize_db_rel_key(&k), v))
+            .collect();
+        let raw_key = default_key
+            .or_else(|| normalized.values().next().copied())
+            .ok_or_else(|| anyhow!("at least one database key is required"))?;
+        Ok(Self {
+            db_storage,
+            raw_key,
+            db_keys: normalized,
+            cache: shared_cache(),
+            my_wxid: None,
+            cursors: Mutex::default(),
+            read_connections: std::sync::atomic::AtomicUsize::new(1),
+            stale_reruns: Default::default(),
+        })
+    }
+
+    /// 追加按相对路径映射的分库密钥（键会统一归一化为小写 `/` 分隔路径）。
+    #[must_use]
+    pub fn with_db_keys(mut self, db_keys: HashMap<String, [u8; 32]>) -> Self {
+        for (k, v) in db_keys {
+            self.db_keys.insert(normalize_db_rel_key(&k), v);
+        }
+        self
+    }
+
+    /// 为指定数据库文件选择匹配密钥：优先命中分库映射（完整相对路径或文件名），否则回退主密钥。
+    fn key_for_path(&self, path: &Path) -> [u8; 32] {
+        if !self.db_keys.is_empty() {
+            if let Ok(rel) = path.strip_prefix(&self.db_storage) {
+                let norm = normalize_db_rel_key(&rel.to_string_lossy());
+                if let Some(key) = self.db_keys.get(&norm) {
+                    return *key;
+                }
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let norm = normalize_db_rel_key(name);
+                if let Some(key) = self.db_keys.get(&norm) {
+                    return *key;
+                }
+            }
+        }
+        self.raw_key
+    }
+
+    /// 按页只读验证指定数据库文件是否可用当前密钥真实解开并读出 SQLite schema。
+    ///
+    /// # Errors
+    ///
+    /// 文件不存在、密钥与该库不匹配、HMAC 校验失败或 schema 损坏时返回错误。
+    pub fn verify_db_readable(&self, path: &Path) -> Result<()> {
+        self.with_db(path, |conn| {
+            let _count: i64 =
+                conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+            Ok(())
         })
     }
 
@@ -311,10 +402,11 @@ impl Account {
             paths
                 .iter()
                 .filter(|p| {
+                    let key = self.key_for_path(p);
                     !cache
                         .entries
                         .get(p.as_path())
-                        .is_some_and(|s| s.key == self.raw_key)
+                        .is_some_and(|s| s.key == key)
                 })
                 .collect()
         };
@@ -331,6 +423,7 @@ impl Account {
     }
 
     fn snapshot(&self, path: &Path) -> Result<(Arc<Mutex<Conn>>, Arc<CipherFile>)> {
+        let key = self.key_for_path(path);
         let known_cipher = {
             let mut cache = self
                 .cache
@@ -339,7 +432,7 @@ impl Account {
             cache.tick += 1;
             let tick = cache.tick;
             match cache.entries.get_mut(path) {
-                Some(entry) if entry.key == self.raw_key => {
+                Some(entry) if entry.key == key => {
                     // 通过快照持有的句柄查询：不重新打开文件
                     if entry.file.unchanged() && !entry.file.is_stale() {
                         entry.last_used = tick;
@@ -369,7 +462,7 @@ impl Account {
 
         // 打开时不持有缓存的锁，这期间其他文件也可以打开。快照打开文件时取文件戳：
         // 这期间发生的变化会让下一次调用重新打开。
-        let file = Arc::new(CipherFile::open(path, &self.raw_key, known_cipher)?);
+        let file = Arc::new(CipherFile::open(path, &key, known_cipher)?);
         let conn = cipher_vfs::open_connection(file.clone())?;
         configure_sqlite();
         let conn = Arc::new(Mutex::new(Conn { conn, sized: false })); // 由 `read_db` 设置页缓存大小
@@ -384,7 +477,7 @@ impl Account {
             Snapshot {
                 conns: vec![conn.clone()],
                 file: file.clone(),
-                key: self.raw_key,
+                key,
                 last_used: tick,
             },
         );

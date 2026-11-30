@@ -502,17 +502,33 @@ fn default_wechat_data_dir_candidates() -> Vec<PathBuf> {
 }
 
 /// 执行宿主真实环境健康自检（不接受任何测试绕过开关）。
+///
+/// 在 macOS 端会调用独立子进程 5 秒防挂死探测，实时校验微信容器目录存在性与「完全磁盘访问权限」。
 #[must_use]
 pub fn default_host_health_check(app_version: &str) -> HealthCheckResponse {
-    let data_dir_exists = detect_default_wechat_data_dir_present();
+    let mut mac_timeout_override: Option<(String, String)> = None;
+    let (data_dir_exists, full_disk_access_granted) = if cfg!(target_os = "macos") {
+        let probe = crate::macos_access::probe_default_macos_wechat_dir(
+            std::time::Duration::from_millis(crate::macos_access::DEFAULT_PROBE_TIMEOUT_MS),
+        );
+        if probe.timed_out {
+            mac_timeout_override = Some((probe.summary, probe.next_action));
+            (true, false)
+        } else {
+            (probe.data_dir_exists, probe.full_disk_access_granted)
+        }
+    } else {
+        (detect_default_wechat_data_dir_present(), true)
+    };
     let eval = evaluate_runtime_state(&RuntimeCheckInput {
         platform: None,
         data_dir_exists,
-        full_disk_access_granted: true,
+        full_disk_access_granted,
         wechat_version: None,
         yellow_risk_acknowledged: false,
         db_key_hex: None,
     });
+    let (summary, next_action) = mac_timeout_override.unwrap_or((eval.summary, eval.next_action));
 
     HealthCheckResponse {
         app_name: "线索 AI 私域助手".into(),
@@ -521,8 +537,8 @@ pub fn default_host_health_check(app_version: &str) -> HealthCheckResponse {
         arch: std::env::consts::ARCH.to_string(),
         read_only_mode: true,
         state: eval.state,
-        summary: eval.summary,
-        next_action: eval.next_action,
+        summary,
+        next_action,
         checks: eval.checks,
     }
 }

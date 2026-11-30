@@ -80,6 +80,9 @@ pub struct SnsPost {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SnsMedia {
+    /// 媒体在微信动态 XML 中的 `<id>`（用于 `Sns/Img/` 缓存索引 `md5("{tl_id}_{media_id}_{mt}")`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// 完整的图片或视频地址。
     pub url: String,
     /// 缩略图地址。

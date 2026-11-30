@@ -541,8 +541,21 @@ impl Fixture {
 
     /// 写入含这些动态的 `sns/sns.db`。
     pub fn sns_db(&self, posts: &[SnsPostSpec<'_>]) {
+        self.sns_db_with_break_flags(posts, &[]);
+    }
+
+    /// 写入含动态及可选 `SnsUserTimeLineBreakFlagV2` 残影表的 `sns/sns.db`。
+    pub fn sns_db_with_break_flags(
+        &self,
+        posts: &[SnsPostSpec<'_>],
+        break_flags: &[(&str, i64)],
+    ) {
         let rows: Vec<(i64, &str, String)> =
             posts.iter().map(|p| (p.tid, p.user, p.xml())).collect();
+        let flags: Vec<(String, i64)> = break_flags
+            .iter()
+            .map(|(u, tid)| ((*u).to_string(), *tid))
+            .collect();
         self.write(
             "sns/sns.db",
             plain_db_with(move |c: &Connection| {
@@ -554,8 +567,38 @@ impl Fixture {
                     )
                     .unwrap();
                 }
+                if !flags.is_empty() {
+                    c.execute_batch(
+                        "create table SnsUserTimeLineBreakFlagV2(user_name text, tid integer)",
+                    )
+                    .unwrap();
+                    for (user, tid) in &flags {
+                        c.execute(
+                            "insert into SnsUserTimeLineBreakFlagV2(user_name, tid) values (?1, ?2)",
+                            params![user, tid],
+                        )
+                        .unwrap();
+                    }
+                }
             }),
         );
+    }
+
+    /// 用指定 32 字节原始密钥加密并写入相对 `db_storage` 的自定义测试库（供分库密钥测试使用）。
+    pub fn write_encrypted_db_with_key(
+        &self,
+        rel: &str,
+        raw_key: &[u8; 32],
+        init: impl FnOnce(&Connection),
+    ) {
+        let plain = plain_db_with(init);
+        let cipher = PageCipher::derive(raw_key, &SALT);
+        let encrypted = encrypt_db(&plain, &cipher);
+        let target = self.db_storage().join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(target, encrypted).unwrap();
     }
 
     /// 写入含这些语音的 `message/media_<n>.db`。
