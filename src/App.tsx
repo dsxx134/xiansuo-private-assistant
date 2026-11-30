@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as Separator from "@radix-ui/react-separator";
 import * as Tabs from "@radix-ui/react-tabs";
 import {
@@ -126,33 +126,61 @@ export function App() {
   const [imagePathInput, setImagePathInput] = useState("");
   const [decryptedImage, setDecryptedImage] = useState<DecryptImageResult | null>(null);
 
+  const probeSeqRef = useRef(0);
+  const formRef = useRef({
+    installDir,
+    dataDir,
+    kvcommDir,
+    selectedAccountId,
+    yellowAck,
+  });
+  formRef.current = {
+    installDir,
+    dataDir,
+    kvcommDir,
+    selectedAccountId,
+    yellowAck,
+  };
+
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
   }, [darkMode]);
 
-  const buildCommonPaths = useCallback(() => {
-    const trimmedInstall = installDir.trim() || undefined;
-    const trimmedData = dataDir.trim() || undefined;
-    const trimmedAccount = selectedAccountId.trim() || undefined;
-    const trimmedKv = kvcommDir.trim() ? [kvcommDir.trim()] : undefined;
-    return {
-      installDir: trimmedInstall,
-      dataDir: trimmedData,
-      accountId: trimmedAccount,
-      kvcommDirs: trimmedKv,
-    };
-  }, [installDir, dataDir, selectedAccountId, kvcommDir]);
+  const buildCommonPaths = useCallback(
+    (overrides?: { dataDir?: string; accountId?: string }) => {
+      const current = formRef.current;
+      const trimmedInstall = current.installDir.trim() || undefined;
+      const rawData = overrides?.dataDir !== undefined ? overrides.dataDir : current.dataDir;
+      const trimmedData = rawData.trim() || undefined;
+      const rawAccount =
+        overrides?.accountId !== undefined ? overrides.accountId : current.selectedAccountId;
+      const trimmedAccount = rawAccount.trim() || undefined;
+      const trimmedKv = current.kvcommDir.trim() ? [current.kvcommDir.trim()] : undefined;
+      return {
+        installDir: trimmedInstall,
+        dataDir: trimmedData,
+        accountId: trimmedAccount,
+        kvcommDirs: trimmedKv,
+      };
+    },
+    []
+  );
 
   const refreshEnvironment = useCallback(
-    async (ackOverride?: boolean) => {
+    async (overrides?: { yellowAck?: boolean; accountId?: string; dataDir?: string }) => {
       if (!isTauriRuntime()) {
         setIpcNotice("当前为纯浏览器预览模式（未挂载 Tauri 桌面宿主）。");
         return;
       }
+      const seq = ++probeSeqRef.current;
       setBusy(true);
       setLastRejection(null);
       try {
-        const paths = buildCommonPaths();
+        const paths = buildCommonPaths({
+          dataDir: overrides?.dataDir,
+          accountId: overrides?.accountId,
+        });
+        const effectiveYellowAck = overrides?.yellowAck ?? formRef.current.yellowAck;
         const [h, caps, probe] = await Promise.all([
           healthCheck(),
           getEngineCapabilities(),
@@ -161,29 +189,40 @@ export function App() {
             dataDir: paths.dataDir,
             accountId: paths.accountId,
             kvcommDirs: paths.kvcommDirs,
-            yellowRiskAcknowledged: ackOverride ?? yellowAck,
+            yellowRiskAcknowledged: effectiveYellowAck,
           }),
         ]);
+        if (seq !== probeSeqRef.current) {
+          return;
+        }
         setHealth(h);
         setCapabilities(caps);
         setWinProbe(probe);
-        if (!selectedAccountId && probe.selectedAccountId) {
-          setSelectedAccountId(probe.selectedAccountId);
+        const currentAcct = paths.accountId ?? "";
+        const acctStillExists =
+          currentAcct !== "" && probe.accounts.some((a) => a.accountId === currentAcct);
+        if (!acctStillExists) {
+          setSelectedAccountId(probe.selectedAccountId ?? "");
         }
         setIpcNotice(
           `已连通桌面内核 v${h.appVersion}（${h.platform}/${h.arch} · 纯磁盘只读模式 · 零接触进程）`
         );
       } catch (err) {
+        if (seq !== probeSeqRef.current) {
+          return;
+        }
         if (isCommandError(err)) {
           setLastRejection(err);
         } else {
           setIpcNotice(`环境体检调用异常：${String(err)}`);
         }
       } finally {
-        setBusy(false);
+        if (seq === probeSeqRef.current) {
+          setBusy(false);
+        }
       }
     },
-    [buildCommonPaths, selectedAccountId, yellowAck]
+    [buildCommonPaths]
   );
 
   useEffect(() => {
@@ -193,6 +232,10 @@ export function App() {
   const handleCaptureKey = useCallback(
     async (cancelled = false) => {
       if (!isTauriRuntime()) return;
+      if (cancelled) {
+        setYellowAck(false);
+        formRef.current.yellowAck = false;
+      }
       setCapturing(!cancelled);
       setBusy(true);
       setLastRejection(null);
@@ -205,14 +248,18 @@ export function App() {
           installDir: paths.installDir,
           dataDir: paths.dataDir,
           accountId: paths.accountId,
-          yellowRiskAcknowledged: yellowAck,
+          yellowRiskAcknowledged: cancelled ? false : formRef.current.yellowAck,
           userCancelled: cancelled,
           timeoutSecs: 60,
         });
+        setSelectedAccountId(res.accountId);
         setActionMessage(
           `✅ ${res.summary}（凭据后端：${res.storageBackend}，版本：${res.wechatVersion}）`
         );
-        await refreshEnvironment(yellowAck);
+        await refreshEnvironment({
+          yellowAck: formRef.current.yellowAck,
+          accountId: res.accountId,
+        });
       } catch (err) {
         if (isCommandError(err)) {
           setLastRejection(err);
@@ -225,7 +272,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [buildCommonPaths, refreshEnvironment, yellowAck]
+    [buildCommonPaths, refreshEnvironment]
   );
 
   const handleCancelCapture = useCallback(async () => {
@@ -252,7 +299,7 @@ export function App() {
       });
       setManualKeyHex("");
       setActionMessage(`✅ ${res.summary}（存储于 ${res.storageBackend}）`);
-      await refreshEnvironment(yellowAck);
+      await refreshEnvironment();
     } catch (err) {
       if (isCommandError(err)) {
         setLastRejection(err);
@@ -262,7 +309,7 @@ export function App() {
     } finally {
       setBusy(false);
     }
-  }, [buildCommonPaths, manualKeyHex, refreshEnvironment, yellowAck]);
+  }, [buildCommonPaths, manualKeyHex, refreshEnvironment]);
 
   const handleDeleteStoredKey = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -282,7 +329,7 @@ export function App() {
       setActionMessage(
         res.deleted ? "已从本机加密凭据库清除该账号密钥。" : "本机凭据库中原本没有该账号的密钥。"
       );
-      await refreshEnvironment(yellowAck);
+      await refreshEnvironment();
     } catch (err) {
       if (isCommandError(err)) {
         setLastRejection(err);
@@ -292,7 +339,7 @@ export function App() {
     } finally {
       setBusy(false);
     }
-  }, [buildCommonPaths, refreshEnvironment, yellowAck]);
+  }, [buildCommonPaths, refreshEnvironment]);
 
   const handleLoadOfflineData = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -382,7 +429,7 @@ export function App() {
       setActionMessage(
         `✅ 纯硬盘图片密钥推导完成（校验方式：${res.verification}，零接触微信进程，已加密存入凭据库）`
       );
-      await refreshEnvironment(yellowAck);
+      await refreshEnvironment();
     } catch (err) {
       if (isCommandError(err)) {
         setLastRejection(err);
@@ -392,7 +439,7 @@ export function App() {
     } finally {
       setBusy(false);
     }
-  }, [buildCommonPaths, refreshEnvironment, yellowAck]);
+  }, [buildCommonPaths, refreshEnvironment]);
 
   const handleDecryptSampleImage = useCallback(async () => {
     if (!isTauriRuntime() || !imagePathInput.trim()) return;
@@ -608,7 +655,7 @@ export function App() {
                         onChange={(e) => {
                           const next = e.target.checked;
                           setYellowAck(next);
-                          void refreshEnvironment(next);
+                          void refreshEnvironment({ yellowAck: next });
                         }}
                       />
                       我已知晓该 4.x 版本尚未进入实机验证绿灯清单，显式确认风险后执行一次取钥
@@ -676,7 +723,10 @@ export function App() {
                 <span style={{ color: "var(--xpa-muted)" }}>可选自定义 xwechat_files 目录</span>
                 <input
                   value={dataDir}
-                  onChange={(e) => setDataDir(e.target.value)}
+                  onChange={(e) => {
+                    setDataDir(e.target.value);
+                    setSelectedAccountId("");
+                  }}
                   placeholder="留空则自动探测"
                   className="rounded-lg border bg-transparent px-2.5 py-1.5"
                   style={{ borderColor: "var(--xpa-border)" }}
@@ -686,7 +736,11 @@ export function App() {
                 <span style={{ color: "var(--xpa-muted)" }}>目标账号</span>
                 <select
                   value={selectedAccountId}
-                  onChange={(e) => setSelectedAccountId(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setSelectedAccountId(next);
+                    void refreshEnvironment({ accountId: next });
+                  }}
                   className="rounded-lg border bg-transparent px-2.5 py-1.5"
                   style={{ borderColor: "var(--xpa-border)" }}
                 >

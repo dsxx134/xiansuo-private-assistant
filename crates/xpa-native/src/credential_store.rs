@@ -190,8 +190,8 @@ impl CredentialBackend for WindowsCredentialStore {
         // SAFETY: `credential` 内的指针全部指向本函数栈上存活的缓冲区（`target_wide`、`user_wide`、
         // `blob_copy`），且 `CredentialBlobSize` 精确等于 `blob_copy.len()`；`CredWriteW` 不保留这些指针。
         let ok = unsafe { CredWriteW(&raw const credential, 0) };
-        // 用完后原地清零临时缓冲区，避免明文密钥滞留堆内存。
-        blob_copy.fill(0);
+        // 用 `write_volatile` + 内存屏障清零临时缓冲区，防止编译器死存储消除导致明文滞留堆内存。
+        zeroize_bytes(&mut blob_copy);
         if ok == 0 {
             let err = std::io::Error::last_os_error();
             bail!("CredWriteW failed: {err}");
@@ -265,6 +265,17 @@ impl CredentialBackend for WindowsCredentialStore {
         }
         Ok(true)
     }
+}
+
+/// 使用 `write_volatile` 与编译器屏障原地清零敏感字节切片，避免死存储消除。
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` 来自独占可变引用 `&mut [u8]`，指针有效且对齐。
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// 返回当前平台默认的凭据存储后端。

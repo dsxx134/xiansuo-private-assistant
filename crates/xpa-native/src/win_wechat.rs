@@ -366,6 +366,9 @@ pub fn discover_windows_wechat_install(install_dir_override: Option<&Path>) -> W
 }
 
 /// 纯磁盘探测本机 Windows 微信 4.x `xwechat_files` 数据根目录。
+///
+/// 当存在多个候选目录（如默认 `Documents\xwechat_files` 与自定义盘符 `<盘符>:\xwechat_files`）时，
+/// 优先返回包含至少一个有效账号 `db_storage/session/session.db` 的目录，再回退到首个已存在的目录。
 #[must_use]
 pub fn discover_windows_data_root(data_dir_override: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = data_dir_override {
@@ -374,17 +377,58 @@ pub fn discover_windows_data_root(data_dir_override: Option<&Path>) -> Option<Pa
 
     #[cfg(windows)]
     {
-        for candidate in windows_data_root_candidates() {
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
+        let candidates = windows_data_root_candidates();
+        if let Some(with_accounts) = candidates
+            .iter()
+            .find(|dir| dir.is_dir() && dir_has_any_account_session_db(dir))
+        {
+            return Some(with_accounts.clone());
+        }
+        if let Some(existing) = candidates.into_iter().find(|dir| dir.is_dir()) {
+            return Some(existing);
         }
     }
 
     None
 }
 
-/// 按需查找当前正在运行的 Windows 微信 4.x（`Weixin.exe`）进程 PID 列表。
+/// `Weixin.exe` 进程快照条目（仅用于通过版本门禁后的按需主进程定位）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeixinProcessCandidate {
+    /// 进程 ID。
+    pub pid: u32,
+    /// 父进程 ID（用于区分根 `Weixin.exe` 与其渲染/辅助子进程）。
+    pub parent_pid: u32,
+}
+
+/// 将 `Weixin.exe` 进程列表按「根进程优先、子进程在后、同级按 PID 升序」排序并去重。
+///
+/// Windows 复用 PID 时，子进程 PID 可能小于父进程 PID；通过 `parent_pid` 排除父进程同为
+/// `Weixin.exe` 的子进程，可避免盲选最小 PID 误挂辅助子进程。
+#[must_use]
+pub fn sort_weixin_process_candidates(candidates: &[WeixinProcessCandidate]) -> Vec<u32> {
+    use std::collections::HashSet;
+
+    let all_pids: HashSet<u32> = candidates.iter().map(|c| c.pid).collect();
+    let mut ordered: Vec<(bool, u32)> = candidates
+        .iter()
+        .filter(|c| c.pid > 0)
+        .map(|c| {
+            let is_child_weixin = all_pids.contains(&c.parent_pid) && c.parent_pid != c.pid;
+            (is_child_weixin, c.pid)
+        })
+        .collect();
+    ordered.sort_unstable();
+    let mut out = Vec::with_capacity(ordered.len());
+    for (_is_child, pid) in ordered {
+        if !out.contains(&pid) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// 按需查找当前正在运行的 Windows 微信 4.x（`Weixin.exe`）进程 PID 列表（根进程排在子进程之前）。
 ///
 /// 仅允许在通过红/黄/绿安全版本门禁且用户显式确认「一次取钥」后调用；
 /// 版本检定与离线只读查询绝不可调用本函数。
@@ -425,7 +469,7 @@ pub fn find_running_weixin_pids() -> Result<Vec<u32>> {
         ..Default::default()
     };
 
-    let mut pids = Vec::new();
+    let mut candidates = Vec::new();
     // SAFETY: `entry.dwSize` 已初始化，`snapshot.0` 为有效句柄。
     let mut has_next = unsafe { Process32FirstW(snapshot.0, &raw mut entry) } != 0;
     while has_next {
@@ -436,15 +480,16 @@ pub fn find_running_weixin_pids() -> Result<Vec<u32>> {
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
         if name.eq_ignore_ascii_case("Weixin.exe") {
-            pids.push(entry.th32ProcessID);
+            candidates.push(WeixinProcessCandidate {
+                pid: entry.th32ProcessID,
+                parent_pid: entry.th32ParentProcessID,
+            });
         }
         // SAFETY: `entry.dwSize` 保持不变，`snapshot.0` 仍有效。
         has_next = unsafe { Process32NextW(snapshot.0, &raw mut entry) } != 0;
     }
 
-    pids.sort_unstable();
-    pids.dedup();
-    Ok(pids)
+    Ok(sort_weixin_process_candidates(&candidates))
 }
 
 /// 非 Windows 平台占位实现：返回空列表。
@@ -676,91 +721,244 @@ fn windows_wechat_3x_install_candidates() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(any(test, windows))]
+fn expand_userprofile_prefix(raw: &str, userprofile: Option<&Path>) -> Option<PathBuf> {
+    const TOKEN: &str = "%USERPROFILE%";
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= TOKEN.len() && trimmed[..TOKEN.len()].eq_ignore_ascii_case(TOKEN) {
+        let rest = trimmed[TOKEN.len()..].trim_start_matches(['\\', '/']);
+        return userprofile.map(|profile| {
+            let mut base = profile.to_path_buf();
+            if !rest.is_empty() {
+                base.push(rest);
+            }
+            base
+        });
+    }
+    Some(PathBuf::from(trimmed))
+}
+
 #[cfg(windows)]
 fn windows_documents_dir() -> Option<PathBuf> {
     use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 
+    let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     if let Some(raw) = read_registry_string(
         HKEY_CURRENT_USER,
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
         "Personal",
         0,
     ) {
-        let expanded = if let Some(rest) = raw.strip_prefix("%USERPROFILE%") {
-            std::env::var_os("USERPROFILE").map(|profile| {
-                let mut base = PathBuf::from(profile);
-                base.push(rest.trim_start_matches(['\\', '/']));
-                base
-            })
-        } else {
-            Some(PathBuf::from(raw))
-        };
-        if let Some(dir) = expanded.filter(|p| p.is_dir()) {
+        if let Some(dir) =
+            expand_userprofile_prefix(&raw, userprofile.as_deref()).filter(|p| p.is_dir())
+        {
             return Some(dir);
         }
     }
 
-    std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Documents"))
+    userprofile.map(|p| p.join("Documents"))
 }
 
-#[cfg(windows)]
-fn resolve_save_path_to_xwechat_files(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim().trim_matches('"');
+/// 将微信配置文件（`<hash>.ini` / `global_config`）或注册表保存路径规范化为 `xwechat_files` 目录路径。
+///
+/// 支持四种真实形态：
+/// 1. `MyDocument:` → `<docs>\xwechat_files`
+/// 2. 盘符根目录（如 `D:\` / `D:/` / `D:`）→ `D:\xwechat_files`
+/// 3. 自定义父目录（如 `D:\WeChatData`）→ `D:\WeChatData\xwechat_files`
+/// 4. 已指向 `xwechat_files`（如 `D:\WeChatData\xwechat_files`）→ 原样返回
+#[cfg(any(test, windows))]
+fn resolve_save_path_to_xwechat_files_with_docs(
+    raw: &str,
+    docs_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .trim_matches(['"', '\'', ';', ',']);
     if trimmed.is_empty() {
         return None;
     }
     if trimmed.eq_ignore_ascii_case("MyDocument:") {
-        return windows_documents_dir().map(|d| d.join("xwechat_files"));
+        return docs_dir.map(|d| d.join("xwechat_files"));
     }
-    let path = PathBuf::from(trimmed);
-    if path
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("xwechat_files"))
-    {
-        Some(path)
+
+    let bytes = trimmed.as_bytes();
+    // 兼容仅写盘符根目录 `D:` / `D:\` / `D:/`
+    let normalized = if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{trimmed}\\")
     } else {
-        Some(path.join("xwechat_files"))
+        trimmed.to_string()
+    };
+
+    let without_trailing = normalized.trim_end_matches(['\\', '/']);
+    let last_segment = without_trailing
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    if last_segment.eq_ignore_ascii_case("xwechat_files") {
+        return Some(PathBuf::from(without_trailing));
     }
+
+    // 跨平台安全拼接 Windows 风格路径与当前平台路径
+    if without_trailing.len() == 2
+        && without_trailing.as_bytes()[0].is_ascii_alphabetic()
+        && without_trailing.as_bytes()[1] == b':'
+    {
+        return Some(PathBuf::from(format!("{without_trailing}\\xwechat_files")));
+    }
+
+    if normalized.contains('\\') && !normalized.contains('/') {
+        Some(PathBuf::from(format!("{without_trailing}\\xwechat_files")))
+    } else {
+        Some(PathBuf::from(without_trailing).join("xwechat_files"))
+    }
+}
+
+/// 从微信 4.1.x `%APPDATA%\Tencent\xwechat\config\*.ini`（或 `All Users\config\*`）纯文本配置解析路径。
+#[cfg(any(test, windows))]
+fn extract_paths_from_ini_text(text: &str, docs_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('[') || line.starts_with('#') || line.starts_with(';')
+        {
+            continue;
+        }
+        // 既兼容整行纯路径（真实微信 4.1.x `<32位哈希>.ini` 格式），也兼容 `key=value` 形式
+        let candidate = match line.split_once('=') {
+            Some((_k, v)) => v.trim(),
+            None => line,
+        };
+        let is_mydoc = candidate.eq_ignore_ascii_case("MyDocument:");
+        let is_drive_path = candidate.len() >= 2
+            && candidate.as_bytes()[0].is_ascii_alphabetic()
+            && candidate.as_bytes()[1] == b':';
+        if !is_mydoc && !is_drive_path {
+            continue;
+        }
+        if let Some(resolved) = resolve_save_path_to_xwechat_files_with_docs(candidate, docs_dir) {
+            if !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(test, windows))]
+fn collect_paths_from_xwechat_config_dir(
+    config_dir: &Path,
+    docs_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(config_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+
+    let mut out = Vec::new();
+    for file in files {
+        let name_lower = file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        if name_lower.ends_with(".ini") || name_lower.ends_with(".data") {
+            let text = String::from_utf8_lossy(&bytes);
+            for path in extract_paths_from_ini_text(&text, docs_dir) {
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+        }
+        if let Some(path) = extract_path_from_global_config(&bytes, docs_dir) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn dir_has_any_account_session_db(root: &Path) -> bool {
+    if root.join("db_storage").join("session").join("session.db").is_file() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            return false;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with('.') || matches!(name.as_str(), "all_users" | "wmpf" | "backup" | "applet")
+        {
+            return false;
+        }
+        entry
+            .path()
+            .join("db_storage")
+            .join("session")
+            .join("session.db")
+            .is_file()
+    })
 }
 
 #[cfg(windows)]
 fn windows_data_root_candidates() -> Vec<PathBuf> {
     use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 
+    let docs_dir = windows_documents_dir();
     let mut dirs = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+
+    // 1. 扫描 `%APPDATA%\Tencent\xwechat\config\*.ini`、`global_config` 与 `All Users\config\*`
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        let global_cfg = PathBuf::from(appdata)
-            .join("Tencent")
-            .join("xwechat")
-            .join("config")
-            .join("global_config");
-        if let Ok(bytes) = std::fs::read(&global_cfg) {
-            if let Some(path) = extract_path_from_global_config(&bytes) {
-                if !dirs.contains(&path) {
-                    dirs.push(path);
-                }
+        let tencent = PathBuf::from(appdata).join("Tencent");
+        for cfg_dir in [
+            tencent.join("xwechat").join("config"),
+            tencent.join("xwechat").join("All Users").join("config"),
+            tencent.join("WeChat").join("All Users").join("config"),
+        ] {
+            for path in collect_paths_from_xwechat_config_dir(&cfg_dir, docs_dir.as_deref()) {
+                push_unique(path);
             }
         }
     }
 
-    if let Some(raw) = read_registry_string(
-        HKEY_CURRENT_USER,
-        r"Software\Tencent\Weixin",
-        "FileSavePath",
-        0,
-    ) {
-        if let Some(path) = resolve_save_path_to_xwechat_files(&raw) {
-            if !dirs.contains(&path) {
-                dirs.push(path);
+    // 2. 只读注册表 `FileSavePath` 与 `OldFileSavePath` 兜底
+    for (subkey, value) in [
+        (r"Software\Tencent\Weixin", "FileSavePath"),
+        (r"Software\Tencent\Weixin", "OldFileSavePath"),
+        (r"Software\Tencent\WeChat", "FileSavePath"),
+    ] {
+        if let Some(raw) = read_registry_string(HKEY_CURRENT_USER, subkey, value, 0) {
+            if let Some(path) =
+                resolve_save_path_to_xwechat_files_with_docs(&raw, docs_dir.as_deref())
+            {
+                push_unique(path);
             }
         }
     }
 
-    if let Some(docs) = windows_documents_dir() {
-        let candidate = docs.join("xwechat_files");
-        if !dirs.contains(&candidate) {
-            dirs.push(candidate);
-        }
+    // 3. 默认 `Documents\xwechat_files`
+    if let Some(docs) = docs_dir {
+        push_unique(docs.join("xwechat_files"));
     }
 
     dirs
@@ -770,7 +968,7 @@ fn windows_data_root_candidates() -> Vec<PathBuf> {
 ///
 /// 兼容 protobuf 长度前缀落在可打印 ASCII 字符范围内（如 `#D:\WeChatData\xwechat_files`）的情形。
 #[cfg(any(test, windows))]
-fn extract_path_from_global_config(bytes: &[u8]) -> Option<PathBuf> {
+fn extract_path_from_global_config(bytes: &[u8], docs_dir: Option<&Path>) -> Option<PathBuf> {
     let text = String::from_utf8_lossy(bytes);
     for token in text.split(|c: char| c.is_control() || c == '\0') {
         let trimmed = token.trim();
@@ -786,18 +984,10 @@ fn extract_path_from_global_config(bytes: &[u8]) -> Option<PathBuf> {
                 && (raw_bytes[idx + 2] == b'\\' || raw_bytes[idx + 2] == b'/')
             {
                 let candidate_str = trimmed[idx..].trim_end_matches(['"', '\'', ';', ',']);
-                let path = PathBuf::from(candidate_str);
-                let last_segment = candidate_str
-                    .trim_end_matches(['\\', '/'])
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or("");
-                if last_segment.eq_ignore_ascii_case("xwechat_files") {
-                    return Some(path);
-                }
-                let nested = path.join("xwechat_files");
-                if nested.is_dir() {
-                    return Some(nested);
+                if let Some(resolved) =
+                    resolve_save_path_to_xwechat_files_with_docs(candidate_str, docs_dir)
+                {
+                    return Some(resolved);
                 }
                 break;
             }
@@ -856,18 +1046,79 @@ mod tests {
     }
 
     #[test]
-    fn extracts_custom_xwechat_files_path_from_global_config() {
+    fn extracts_custom_xwechat_files_path_from_global_config_and_ini_files() {
+        let docs = PathBuf::from("/Users/test/Documents");
+
         let payload = b"\x00\x01D:\\WeChatData\\xwechat_files\x00\x02";
-        let extracted = extract_path_from_global_config(payload).unwrap();
+        let extracted = extract_path_from_global_config(payload, Some(&docs)).unwrap();
         assert_eq!(extracted, PathBuf::from(r"D:\WeChatData\xwechat_files"));
 
         // protobuf 长度字节恰好为可打印 ASCII（如 `#` = 0x23）时同样能准确切出盘符起点
         let prefixed = b"\x0a#D:\\WeChatCustom\\xwechat_files\x10\x01";
-        let extracted_prefixed = extract_path_from_global_config(prefixed).unwrap();
+        let extracted_prefixed = extract_path_from_global_config(prefixed, Some(&docs)).unwrap();
         assert_eq!(
             extracted_prefixed,
             PathBuf::from(r"D:\WeChatCustom\xwechat_files")
         );
+
+        // 覆盖 4.1.x `<32位哈希>.ini` 四种形态：盘符根目录、子目录、直接写 xwechat_files、MyDocument:
+        assert_eq!(
+            extract_paths_from_ini_text("D:\\\n", Some(&docs)),
+            vec![PathBuf::from(r"D:\xwechat_files")]
+        );
+        assert_eq!(
+            extract_paths_from_ini_text("D:\\WeChatData\n", Some(&docs)),
+            vec![PathBuf::from(r"D:\WeChatData\xwechat_files")]
+        );
+        assert_eq!(
+            extract_paths_from_ini_text("D:\\WeChatData\\xwechat_files\n", Some(&docs)),
+            vec![PathBuf::from(r"D:\WeChatData\xwechat_files")]
+        );
+        assert_eq!(
+            extract_paths_from_ini_text("MyDocument:\n", Some(&docs)),
+            vec![docs.join("xwechat_files")]
+        );
+
+        // 目录扫描测试：读取 `<32位哈希>.ini`
+        let cfg_dir = TestDir::new("xpa-xwechat-cfg");
+        std::fs::write(
+            cfg_dir.join("0123456789abcdef0123456789abcdef.ini"),
+            "E:\\\r\n",
+        )
+        .unwrap();
+        let scanned = collect_paths_from_xwechat_config_dir(&cfg_dir, Some(&docs));
+        assert_eq!(scanned, vec![PathBuf::from(r"E:\xwechat_files")]);
+
+        // `%USERPROFILE%` 展开大小写不敏感
+        let expanded = expand_userprofile_prefix(
+            "%userprofile%\\Documents",
+            Some(Path::new("/Users/test")),
+        )
+        .unwrap();
+        assert_eq!(expanded, PathBuf::from("/Users/test").join("Documents"));
+    }
+
+    #[test]
+    fn sorts_root_weixin_process_before_child_even_when_child_pid_is_smaller() {
+        let candidates = [
+            // 子进程复用了更小的 PID 1200，父进程是 4800
+            WeixinProcessCandidate {
+                pid: 1200,
+                parent_pid: 4800,
+            },
+            // 另一个子进程 5200
+            WeixinProcessCandidate {
+                pid: 5200,
+                parent_pid: 4800,
+            },
+            // 根进程 4800，其父进程为 explorer.exe（900）
+            WeixinProcessCandidate {
+                pid: 4800,
+                parent_pid: 900,
+            },
+        ];
+        let ordered = sort_weixin_process_candidates(&candidates);
+        assert_eq!(ordered, vec![4800, 1200, 5200]);
     }
 
     #[cfg(windows)]

@@ -7,4 +7,4 @@ mod locator;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod platform;
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use platform::{interrupt, CaptureDiagnostics, Hook, KeyLocation};
+pub use platform::{interrupt, interrupt_and_wait_timeout, CaptureDiagnostics, Hook, KeyLocation};

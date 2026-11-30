@@ -298,6 +298,28 @@ pub fn interrupt() -> bool {
     cancel(&interrupts().lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// 停下所有正在运行的挂钩，并最多等待 `timeout` 直到每个挂钩的调试器线程恢复寄存器、解除附加并退出。
+///
+/// 供无控制台窗口的桌面 GUI 应用在关闭窗口或退出进程前调用，防止遗留硬件断点导致微信触发未处理的
+/// `STATUS_SINGLE_STEP` 异常。返回是否有需要停下的挂钩。
+pub fn interrupt_and_wait_timeout(timeout: Duration) -> bool {
+    let hooks: Vec<_> = interrupts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let handled = cancel(&hooks);
+    if !handled {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    for hook in &hooks {
+        while hook.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    true
+}
+
 /// 请 `hooks` 中仍在运行的每个挂钩停下；返回是否有这样的挂钩。
 fn cancel(hooks: &[Weak<AtomicBool>]) -> bool {
     let mut handled = false;

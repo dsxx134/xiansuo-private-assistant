@@ -142,6 +142,22 @@ impl WxKey {
     }
 }
 
+/// 安全中断正在进行中的 Windows 一次取钥，并最多等待 `timeout` 确认调试寄存器恢复且调试器已解除附加。
+///
+/// 非 Windows x64 平台恒返回 `false`。
+#[must_use]
+pub fn interrupt_capture_and_wait(timeout: std::time::Duration) -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        crate::windows_db_key::interrupt_and_wait_timeout(timeout)
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = timeout;
+        false
+    }
+}
+
 /// 没有取得数据库密钥的原因。
 #[derive(Debug, PartialEq, Eq)]
 pub enum DbKeyError {

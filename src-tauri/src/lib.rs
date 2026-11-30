@@ -5,6 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::Manager;
@@ -83,6 +84,31 @@ impl AppServices {
             key_capturer,
             capture_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// 当前是否有一次取钥任务正在等待微信登录。
+    #[must_use]
+    pub fn is_capture_in_flight(&self) -> bool {
+        self.capture_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// 在窗口关闭或进程退出前安全中断在途取钥，并最多等待 `timeout` 直到调试器摘除硬件断点且单飞标志复位。
+    pub fn shutdown_active_capture(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut interrupted = self.key_capturer.interrupt_and_wait(timeout);
+        while self.capture_in_flight.load(Ordering::SeqCst) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if !interrupted && self.key_capturer.interrupt_and_wait(remaining) {
+                interrupted = true;
+            }
+            if self.capture_in_flight.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        interrupted || !self.capture_in_flight.load(Ordering::SeqCst)
     }
 }
 
@@ -230,22 +256,30 @@ pub mod commands {
         .map_err(|err| map_join_error(&err))?
     }
 
-    /// 立即安全取消正在进行中的 Windows 一次取钥并解除临时调试附加。
+    /// 立即安全取消正在进行中的 Windows 一次取钥并等待调试器恢复寄存器与解除附加。
+    ///
+    /// # Errors
+    ///
+    /// 后台取消等待线程异常退出时返回结构化错误。
     #[tauri::command]
-    pub fn cancel_windows_key_capture() -> CancelCaptureResult {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        let interrupted = xpa_native::windows_db_key::interrupt();
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        let interrupted = false;
+    pub async fn cancel_windows_key_capture(
+        services: State<'_, AppServices>,
+    ) -> Result<CancelCaptureResult, CommandError> {
+        let capturer = Arc::clone(&services.key_capturer);
+        let interrupted = tauri::async_runtime::spawn_blocking(move || {
+            capturer.interrupt_and_wait(std::time::Duration::from_secs(3))
+        })
+        .await
+        .map_err(|err| map_join_error(&err))?;
 
-        CancelCaptureResult {
+        Ok(CancelCaptureResult {
             interrupted,
             message: if interrupted {
-                "已发送安全中断信号，正在恢复寄存器并解除对微信的临时附加。".into()
+                "已发送安全中断信号，已等待调试器恢复寄存器并解除对微信的临时附加。".into()
             } else {
                 "当前没有运行中的一次取钥会话。".into()
             },
-        }
+        })
     }
 
     /// 校验并加密保存手动输入的 64 位数据库密钥到本机凭据库（拒绝格式错误或解不开本地库的密钥）。
@@ -599,7 +633,7 @@ pub fn run() {
             }
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(20));
+                std::thread::sleep(Duration::from_secs(20));
                 eprintln!("XPA_IPC_VERIFY_TIMEOUT=20s");
                 handle.exit(3);
             });
@@ -609,9 +643,28 @@ pub fn run() {
         builder
     };
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("failed to run Xiansuo Private Assistant: {err}");
-        std::process::exit(1);
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if matches!(
+                    event,
+                    tauri::RunEvent::WindowEvent {
+                        event: tauri::WindowEvent::CloseRequested { .. },
+                        ..
+                    } | tauri::RunEvent::ExitRequested { .. }
+                        | tauri::RunEvent::Exit
+                ) {
+                    let services = app_handle.state::<AppServices>();
+                    if services.is_capture_in_flight() {
+                        let _ = services.shutdown_active_capture(Duration::from_secs(5));
+                    }
+                }
+            });
+        }
+        Err(err) => {
+            eprintln!("failed to build Xiansuo Private Assistant: {err}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -1119,6 +1172,48 @@ mod tests {
         // 绝不向前端回显密钥原文
         assert!(!cap_yellow_ok.to_string().contains(&fixture_key_hex));
 
+        // B5：黄灯版本完成一次取钥并模拟重启（yellowRiskAcknowledged=false）后，纯离线体检应直接返回 ready，
+        // 同时保留黄灯提示；且若再次发起取钥未勾选黄灯确认，仍严格拦截。
+        let probe_yellow_offline = invoke_cmd(
+            &webview,
+            "probe_windows_environment",
+            json!({
+                "request": {
+                    "installDir": yellow_str,
+                    "dataDir": data_dir,
+                    "kvcommDirs": [kv_dir],
+                    "yellowRiskAcknowledged": false
+                }
+            }),
+        )
+        .expect("probe yellow offline restart");
+        assert_eq!(probe_yellow_offline["state"], json!("ready"));
+        assert_eq!(probe_yellow_offline["versionGate"]["level"], json!("yellow"));
+        assert_eq!(
+            probe_yellow_offline["versionGate"]["requiresConfirmation"],
+            json!(true)
+        );
+        assert_eq!(probe_yellow_offline["processTouched"], json!(false));
+
+        let recapture_without_ack = invoke_cmd(
+            &webview,
+            "capture_windows_db_key",
+            json!({
+                "request": {
+                    "installDir": yellow_str,
+                    "dataDir": data_dir,
+                    "yellowRiskAcknowledged": false
+                }
+            }),
+        )
+        .expect_err("re-capture on yellow version without ack must still be gated");
+        assert_eq!(
+            recapture_without_ack["code"],
+            json!("VERSION_CONFIRMATION_REQUIRED")
+        );
+        assert_eq!(recapture_without_ack["state"], json!("version_gated"));
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
+
         let probe_ready = invoke_cmd(
             &webview,
             "probe_windows_environment",
@@ -1294,5 +1389,98 @@ mod tests {
         let cancel_idle = invoke_cmd(&webview, "cancel_windows_key_capture", json!({}))
             .expect("cancel_windows_key_capture ok");
         assert_eq!(cancel_idle["interrupted"], json!(false));
+    }
+
+    struct BlockingCapturer {
+        started: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        detached: Arc<AtomicBool>,
+    }
+
+    impl DbKeyCapturer for BlockingCapturer {
+        fn capture(&self, _pid: Option<u32>, timeout: Duration) -> Result<String, CommandError> {
+            self.started.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + timeout;
+            while !self.cancelled.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.detached.store(true, Ordering::SeqCst);
+            Err(CommandError {
+                code: "USER_CANCELLED".into(),
+                state: RuntimeReadinessState::KeyMissingOrInvalid,
+                message: "已安全中断本次取钥并恢复调试寄存器。".into(),
+                recoverable: true,
+                next_action: "可重新发起一次取钥。".into(),
+            })
+        }
+
+        fn interrupt_and_wait(&self, timeout: Duration) -> bool {
+            if !self.started.load(Ordering::SeqCst) || self.detached.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.cancelled.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + timeout;
+            while !self.detached.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.detached.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn shutdown_interrupts_in_flight_capture_and_resets_flag() {
+        let store = Arc::new(MemoryCredentialStore::new());
+        let started = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let detached = Arc::new(AtomicBool::new(false));
+        let capturer = Arc::new(BlockingCapturer {
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+            detached: Arc::clone(&detached),
+        });
+
+        let green_dir = create_install_dir("4.0.3.22", "Weixin.dll");
+        let green_str = green_dir.to_string_lossy().to_string();
+        let app = build_test_app_with(store, capturer);
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock webview");
+
+        let handle = app.handle().clone();
+        let worker = std::thread::spawn(move || {
+            let wv = handle.get_webview_window("main").expect("main webview");
+            invoke_cmd(
+                &wv,
+                "capture_windows_db_key",
+                json!({
+                    "request": {
+                        "installDir": green_str,
+                        "timeoutSecs": 30
+                    }
+                }),
+            )
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while !started.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.load(Ordering::SeqCst), "capture should have started");
+
+        let services = app.state::<AppServices>();
+        assert!(services.is_capture_in_flight());
+
+        // B2：模拟 GUI 窗口关闭 / 宿主退出前同步中断取钥并等待解除附加与单飞标志复位
+        assert!(services.shutdown_active_capture(Duration::from_secs(3)));
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(detached.load(Ordering::SeqCst));
+        assert!(!services.is_capture_in_flight());
+
+        let err = worker
+            .join()
+            .expect("capture worker joins")
+            .expect_err("interrupted capture returns structured cancel error");
+        assert_eq!(err["code"], json!("USER_CANCELLED"));
+        let _ = webview;
     }
 }

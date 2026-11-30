@@ -9,17 +9,17 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use xpa_native::credential_store::CredentialBackend;
+use xpa_native::credential_store::{zeroize_bytes, CredentialBackend};
 use xpa_native::wcdb::Wcdb;
 use xpa_native::win_wechat::{
     discover_windows_data_root, discover_windows_wechat_install, find_running_weixin_pids,
     VersionDetectionSource, WindowsWeChatInstall,
 };
-use xpa_native::wxkey::{DbKeyError, WxKey};
+use xpa_native::wxkey::{interrupt_capture_and_wait, DbKeyError, WxKey};
 
 use crate::chat_msg::map_msg_rows;
 use crate::contract::SnsPost;
@@ -37,6 +37,10 @@ use crate::state::{
 const CREDENTIAL_TARGET_PREFIX: &str = "xiansuo-private-assistant/account/";
 /// 一次取钥默认超时秒数。
 const DEFAULT_CAPTURE_TIMEOUT_SECS: u64 = 60;
+/// 首次登录捕获到密钥后，等待微信落盘 `session.db` 的最长轮询时长。
+const DEFAULT_POST_CAPTURE_DB_WAIT: Duration = Duration::from_secs(5);
+/// 等待 `session.db` 落盘的轮询步长。
+const POST_CAPTURE_DB_POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// 允许内联返回 base64 预览图的最大字节数（4 MiB）。
 const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
 /// 一次查询返回联系人/会话/消息/朋友圈的安全上限。
@@ -78,6 +82,77 @@ pub trait DbKeyCapturer: Send + Sync {
         pid: Option<u32>,
         timeout: Duration,
     ) -> Result<String, CommandError>;
+
+    /// 中断正在进行中的取钥并最多等待 `timeout` 直到调试器恢复寄存器且解除附加。
+    fn interrupt_and_wait(&self, _timeout: Duration) -> bool {
+        false
+    }
+}
+
+/// 从已按「根进程优先」排序的 `Weixin.exe` PID 列表中，选出首个实际加载了 `Weixin.dll` 且可探测特征码的进程。
+///
+/// # Errors
+///
+/// 候选列表为空时返回 `WECHAT_PROCESS_NOT_RUNNING`；若全部候选均无法探测，则返回最具可操作性的错误。
+pub fn select_capturable_weixin_pid(
+    pids: &[u32],
+    mut inspect: impl FnMut(u32) -> Result<(), String>,
+) -> Result<u32, CommandError> {
+    if pids.is_empty() {
+        return Err(CommandError {
+            code: "WECHAT_PROCESS_NOT_RUNNING".into(),
+            state: RuntimeReadinessState::KeyMissingOrInvalid,
+            message: "未检测到正在运行的微信 4.x（Weixin.exe），本助手不会私自拉起微信。".into(),
+            recoverable: true,
+            next_action: "请先手动打开微信 4.x（未登录状态或准备重新登录），再点击一次取钥。".into(),
+        });
+    }
+
+    let mut saw_access_denied = false;
+    let mut saw_not_ready = false;
+    let mut last_detail = String::new();
+    for &candidate in pids {
+        if candidate == 0 {
+            continue;
+        }
+        match inspect(candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) => {
+                if err.contains("ACCESS_DENIED") {
+                    saw_access_denied = true;
+                } else if err.contains("is not loaded yet") || err.contains("os error 24") {
+                    saw_not_ready = true;
+                }
+                last_detail = err;
+            }
+        }
+    }
+
+    if saw_access_denied {
+        return Err(CommandError {
+            code: "CAPTURE_ACCESS_DENIED".into(),
+            state: RuntimeReadinessState::KeyMissingOrInvalid,
+            message: "系统拒绝检查微信进程模块（可能是权限不足或被安全软件拦截）。".into(),
+            recoverable: true,
+            next_action: "请确认以与微信相同的权限级别运行，或放行后重试。".into(),
+        });
+    }
+    if saw_not_ready {
+        return Err(CommandError {
+            code: "WECHAT_NOT_READY".into(),
+            state: RuntimeReadinessState::KeyMissingOrInvalid,
+            message: "已发现微信进程，但尚未检测到已加载 Weixin.dll 的主进程。".into(),
+            recoverable: true,
+            next_action: "请等待微信 4.x 主界面完全打开后重试一次取钥。".into(),
+        });
+    }
+    Err(CommandError {
+        code: "CAPTURE_FAILED".into(),
+        state: RuntimeReadinessState::KeyMissingOrInvalid,
+        message: format!("未找到可定位数据库密钥入口的微信主进程：{last_detail}"),
+        recoverable: true,
+        next_action: "请确认运行的是 Windows x64 微信 4.x 后重试，或导入本地 64 位密钥。".into(),
+    })
 }
 
 /// 生产环境 Windows x64 一次取钥实现（复用 MIT `xpa_native::wxkey::WxKey`）。
@@ -118,12 +193,18 @@ impl DbKeyCapturer for WindowsWxKeyCapturer {
                     recoverable: true,
                     next_action: "请确认已启动微信 4.x 后重试。".into(),
                 })?;
-                *pids.first().ok_or_else(|| CommandError {
-                    code: "WECHAT_PROCESS_NOT_RUNNING".into(),
-                    state: RuntimeReadinessState::KeyMissingOrInvalid,
-                    message: "未检测到正在运行的微信 4.x（Weixin.exe），本助手不会私自拉起微信。".into(),
-                    recoverable: true,
-                    next_action: "请先手动打开微信 4.x（未登录状态或准备重新登录），再点击一次取钥。".into(),
+                select_capturable_weixin_pid(&pids, |candidate_pid| {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    {
+                        xpa_native::windows_db_key::Hook::inspect(candidate_pid)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }
+                    #[cfg(not(all(windows, target_arch = "x86_64")))]
+                    {
+                        let _ = candidate_pid;
+                        Err("Windows x64 is required".into())
+                    }
                 })?
             }
         };
@@ -133,6 +214,10 @@ impl DbKeyCapturer for WindowsWxKeyCapturer {
         wxkey
             .get_db_key_with_tick(target_pid, timeout, &mut on_status, &mut on_tick)
             .map_err(map_db_key_error)
+    }
+
+    fn interrupt_and_wait(&self, timeout: Duration) -> bool {
+        interrupt_capture_and_wait(timeout)
     }
 }
 
@@ -735,7 +820,7 @@ fn save_secrets(
         next_action: "请重试保存凭据。".into(),
     })?;
     let res = store.save(target, &bytes);
-    bytes.fill(0);
+    zeroize_bytes(&mut bytes);
     res.map_err(|err| CommandError {
         code: "CREDENTIAL_STORE_ERROR".into(),
         state: RuntimeReadinessState::KeyMissingOrInvalid,
@@ -851,7 +936,7 @@ fn resolve_target_account(
         }
     })?;
 
-    let accounts = discover_accounts(&data_root, store);
+    let mut accounts = discover_accounts(&data_root, store);
     if accounts.is_empty() {
         return Err(CommandError {
             code: "ENV_UNREADY".into(),
@@ -873,13 +958,13 @@ fn resolve_target_account(
                 recoverable: true,
                 next_action: "请重新执行环境检测并从已发现的账号列表中选择。".into(),
             })?,
-        None => accounts.into_iter().next().ok_or_else(|| CommandError {
-            code: "ENV_UNREADY".into(),
-            state: RuntimeReadinessState::EnvUnready,
-            message: "未检测到可用的微信 4.x 账号目录。".into(),
-            recoverable: true,
-            next_action: "请确认微信数据目录有效后重试。".into(),
-        })?,
+        None => {
+            let preferred_idx = accounts
+                .iter()
+                .position(|a| a.info.has_stored_db_key)
+                .unwrap_or(0);
+            accounts.swap_remove(preferred_idx)
+        }
     };
 
     Ok((data_root, selected))
@@ -981,7 +1066,10 @@ pub fn probe_windows_environment(
 
     let selected = match req.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(wanted) => resolved_accounts.iter().find(|a| a.info.account_id == wanted),
-        None => resolved_accounts.first(),
+        None => resolved_accounts
+            .iter()
+            .find(|a| a.info.has_stored_db_key)
+            .or_else(|| resolved_accounts.first()),
     };
     let selected_account_id = selected.map(|a| a.info.account_id.clone());
     let accounts: Vec<AccountInfo> = resolved_accounts.iter().map(|a| a.info.clone()).collect();
@@ -1053,7 +1141,11 @@ pub fn probe_windows_environment(
         };
     }
 
-    // 2. 版本安全门禁（检测到安装程序时始终先过红/黄/绿门禁）。
+    // 2. 先检查当前选中账号是否已存在有效且可纯离线验通的本机密钥（关掉微信/重启应用后无需再次确认黄灯即可离线只读）。
+    let offline_open_result = selected.map(|acct| open_account_with_stored_key(acct, store));
+    let offline_ready = offline_open_result.as_ref().is_some_and(Result::is_ok);
+
+    // 3. 版本安全门禁（检测到安装程序时保留真实红/黄/绿判定；已验通离线密钥的黄灯版本允许离线 Ready，仅再次取钥需确认）。
     if install.installed {
         match version_gate.level {
             VersionGateLevel::Red => {
@@ -1081,7 +1173,7 @@ pub fn probe_windows_environment(
                     checks,
                 };
             }
-            VersionGateLevel::Yellow if !req.yellow_risk_acknowledged => {
+            VersionGateLevel::Yellow if !req.yellow_risk_acknowledged && !offline_ready => {
                 checks.push(DiagnosticCheck {
                     id: "version_gate".into(),
                     label: "微信红/黄/绿安全版本门禁".into(),
@@ -1106,6 +1198,14 @@ pub fn probe_windows_environment(
                     checks,
                 };
             }
+            VersionGateLevel::Yellow if !req.yellow_risk_acknowledged && offline_ready => {
+                checks.push(DiagnosticCheck {
+                    id: "version_gate".into(),
+                    label: "微信红/黄/绿安全版本门禁".into(),
+                    passed: true,
+                    detail: "当前微信 4.x 属黄灯版本（仅再次发起一次取钥时需勾选确认）；本机凭据库已有有效离线密钥，可直接离线只读".into(),
+                });
+            }
             VersionGateLevel::Green | VersionGateLevel::Yellow => {
                 checks.push(DiagnosticCheck {
                     id: "version_gate".into(),
@@ -1121,8 +1221,8 @@ pub fn probe_windows_environment(
         }
     }
 
-    // 3. 检查本机凭据库密钥并用按页内存只读模式验通 session.db。
-    let Some(acct) = selected else {
+    // 4. 汇总本机凭据库与按页内存只读验库结果。
+    let Some(open_res) = offline_open_result else {
         return WindowsEnvironmentReport {
             platform: "windows".into(),
             state: RuntimeReadinessState::EnvUnready,
@@ -1142,7 +1242,7 @@ pub fn probe_windows_environment(
         };
     };
 
-    match open_account_with_stored_key(acct, store) {
+    match open_res {
         Ok((_wcdb, _secrets)) => {
             checks.push(DiagnosticCheck {
                 id: "credential_vault".into(),
@@ -1150,6 +1250,14 @@ pub fn probe_windows_environment(
                 passed: true,
                 detail: "已从本机加密凭据库读取密钥并通过只读 session.db 校验（关闭微信也可离线工作）".into(),
             });
+            let summary = if install.installed
+                && version_gate.level == VersionGateLevel::Yellow
+                && !req.yellow_risk_acknowledged
+            {
+                "离线只读已就绪：已使用本机加密凭据库密钥验通本地库，关闭微信或重启应用均可直接浏览（当前微信 4.x 为黄灯版本，仅再次取钥需确认风险）。".into()
+            } else {
+                "只读连接已就绪：已通过安全门禁与离线验库，即使退出微信也可 100% 离线只读浏览。".into()
+            };
             WindowsEnvironmentReport {
                 platform: "windows".into(),
                 state: RuntimeReadinessState::Ready,
@@ -1163,7 +1271,7 @@ pub fn probe_windows_environment(
                 accounts,
                 selected_account_id,
                 kvcomm_dirs_found,
-                summary: "只读连接已就绪：已通过安全门禁与离线验库，即使退出微信也可 100% 离线只读浏览。".into(),
+                summary,
                 next_action: "可直接查看联系人、聊天记录、朋友圈与纯硬盘解密图片。".into(),
                 checks,
             }
@@ -1196,21 +1304,116 @@ pub fn probe_windows_environment(
     }
 }
 
+/// 捕获到 64 位密钥后定位并验通对应的本地微信 4.x 账号目录：
+/// - 显式传了 `account_id`：仅校验该账号；
+/// - 未指定 `account_id`：遍历全部已发现账号，自动匹配能解开 `session.db` 的账号；
+/// - 干净机首次登录刚触发开库时，`session.db` 可能有短暂落盘延迟，在 `wait_budget` 内有限轮询等待。
+fn match_account_for_captured_key(
+    data_dir: Option<&str>,
+    account_id: Option<&str>,
+    normalized_key: &str,
+    store: &dyn CredentialBackend,
+    wait_budget: Duration,
+) -> Result<ResolvedAccount, CommandError> {
+    if !is_valid_db_key_hex(normalized_key) {
+        return Err(CommandError {
+            code: "KEY_INVALID_FORMAT".into(),
+            state: RuntimeReadinessState::KeyMissingOrInvalid,
+            message: "捕获到的数据库密钥格式无效（必须为 64 位十六进制字符串）。".into(),
+            recoverable: true,
+            next_action: "请重试一次取钥或手动导入 64 位十六进制密钥。".into(),
+        });
+    }
+
+    let data_override = data_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let wanted_id = account_id.map(str::trim).filter(|s| !s.is_empty());
+    let deadline = Instant::now() + wait_budget;
+    let mut saw_any_account = false;
+
+    loop {
+        if let Some(root) = discover_windows_data_root(data_override.as_deref()) {
+            let accounts = discover_accounts(&root, store);
+            if !accounts.is_empty() {
+                saw_any_account = true;
+            }
+
+            if let Some(wanted) = wanted_id {
+                if let Some(target) = accounts.into_iter().find(|a| a.info.account_id == wanted) {
+                    // 目标账号的 session.db 已存在时立即校验，不匹配无需空等超时。
+                    let _ = verify_key_against_account(&target.dir, normalized_key)?;
+                    return Ok(target);
+                }
+            } else {
+                for acct in accounts {
+                    if verify_key_against_account(&acct.dir, normalized_key).is_ok() {
+                        return Ok(acct);
+                    }
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(POST_CAPTURE_DB_POLL_INTERVAL);
+    }
+
+    if wanted_id.is_some() && saw_any_account {
+        return Err(CommandError {
+            code: "ACCOUNT_NOT_FOUND".into(),
+            state: RuntimeReadinessState::EnvUnready,
+            message: "未在本地微信数据目录中找到指定的账号目录。".into(),
+            recoverable: true,
+            next_action: "请重新执行环境检测并确认目标账号选择，或留空以自动匹配登录账号。".into(),
+        });
+    }
+
+    if saw_any_account {
+        return Err(CommandError {
+            code: "KEY_VERIFICATION_FAILED".into(),
+            state: RuntimeReadinessState::KeyMissingOrInvalid,
+            message: "捕获到的 64 位密钥未能解开本机任何已发现账号的 session.db。".into(),
+            recoverable: true,
+            next_action: "请确认已选正确的 xwechat_files 目录并重新登录微信后重试。".into(),
+        });
+    }
+
+    Err(CommandError {
+        code: "ENV_UNREADY".into(),
+        state: RuntimeReadinessState::EnvUnready,
+        message: "已捕获密钥，但在等待期内仍未检测到微信本地账号库（session.db）完成初始化。".into(),
+        recoverable: true,
+        next_action: "请确认微信登录已完成并指定正确的 xwechat_files 目录后重试。".into(),
+    })
+}
+
 /// 执行受红/黄/绿安全版本门禁前置保护的一次取钥，验证后加密持久化到 Windows 凭据库。
 ///
-/// 门禁未通过或用户取消时立即返回结构化 [`CommandError`]，绝不调用 `capturer`、绝不接触微信进程。
+/// 门禁未通过或用户取消时立即返回结构化 [`CommandError`]，绝不调用 `capturer`、绝不接触微信进程；
+/// 支持干净机首次登录（尚无 `xwechat_files` 时也可先过门禁并挂钩等待登录）及多账号自动匹配。
 ///
 /// # Errors
 ///
-/// 环境未就绪、命中红灯拦截、黄灯未确认或取消、取钥失败、密钥无法解开本地库或写入凭据库失败时返回错误。
+/// 未检测到微信程序、命中红灯拦截、黄灯未确认或取消、取钥失败、密钥无法解开本地库或写入凭据库失败时返回错误。
 pub fn capture_windows_db_key(
     req: &CaptureWindowsKeyRequest,
     store: &dyn CredentialBackend,
     capturer: &dyn DbKeyCapturer,
 ) -> Result<CaptureWindowsKeyResult, CommandError> {
-    let (_data_root, account) =
-        resolve_target_account(req.data_dir.as_deref(), req.account_id.as_deref(), store)?;
+    capture_windows_db_key_with_account_wait(req, store, capturer, DEFAULT_POST_CAPTURE_DB_WAIT)
+}
 
+/// 带可配置首次登录落盘等待时长的 [`capture_windows_db_key`] 实现。
+fn capture_windows_db_key_with_account_wait(
+    req: &CaptureWindowsKeyRequest,
+    store: &dyn CredentialBackend,
+    capturer: &dyn DbKeyCapturer,
+    account_wait_budget: Duration,
+) -> Result<CaptureWindowsKeyResult, CommandError> {
+    // 1. 纯磁盘探测微信安装与版本号（不依赖既有 session.db，允许干净机首次登录前取钥）
     let install_override = req
         .install_dir
         .as_deref()
@@ -1228,6 +1431,7 @@ pub fn capture_windows_db_key(
         });
     }
 
+    // 2. 红/黄/绿版本安全门禁优先判定（无 xwechat_files 时红灯拦截与黄灯取消同样准确生效，零接触进程）
     let decision = evaluate_windows_version_gate(install.version.as_deref());
     match decision.level {
         VersionGateLevel::Red => {
@@ -1260,6 +1464,7 @@ pub fn capture_windows_db_key(
         VersionGateLevel::Green | VersionGateLevel::Yellow => {}
     }
 
+    // 3. 门禁放行后执行一次取钥
     let timeout_secs = req
         .timeout_secs
         .unwrap_or(DEFAULT_CAPTURE_TIMEOUT_SECS)
@@ -1267,8 +1472,14 @@ pub fn capture_windows_db_key(
     let captured_key = capturer.capture(req.pid, Duration::from_secs(timeout_secs))?;
     let normalized_key = captured_key.trim().to_ascii_lowercase();
 
-    // 验通所选账号的 session.db，避免把不匹配的密钥写入系统凭据库。
-    let _verified_wcdb = verify_key_against_account(&account.dir, &normalized_key)?;
+    // 4. 自动匹配并验通对应的本地账号 session.db（支持多账号自动匹配与首次登录短暂落盘等待）
+    let account = match_account_for_captured_key(
+        req.data_dir.as_deref(),
+        req.account_id.as_deref(),
+        &normalized_key,
+        store,
+        account_wait_budget,
+    )?;
 
     let mut secrets = load_secrets(store, &account.credential_target)
         .ok()
@@ -2442,5 +2653,186 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn selects_capturable_weixin_pid_skipping_non_loaded_children() {
+        let picked = select_capturable_weixin_pid(&[1200, 4800, 5200], |pid| {
+            if pid == 4800 {
+                Ok(())
+            } else {
+                Err("Weixin.dll is not loaded yet".into())
+            }
+        })
+        .unwrap();
+        assert_eq!(picked, 4800);
+
+        let err_empty = select_capturable_weixin_pid(&[], |_| Ok(())).unwrap_err();
+        assert_eq!(err_empty.code, "WECHAT_PROCESS_NOT_RUNNING");
+
+        let err_not_ready =
+            select_capturable_weixin_pid(&[1200], |_| Err("Weixin.dll is not loaded yet".into()))
+                .unwrap_err();
+        assert_eq!(err_not_ready.code, "WECHAT_NOT_READY");
+
+        let err_denied =
+            select_capturable_weixin_pid(&[1200], |_| Err("ACCESS_DENIED: denied".into()))
+                .unwrap_err();
+        assert_eq!(err_denied.code, "CAPTURE_ACCESS_DENIED");
+    }
+
+    #[test]
+    fn b4_gates_without_data_dir_matches_second_account_and_handles_first_login_creation() {
+        let store = MemoryCredentialStore::new();
+        let empty_data = TestDir::new("xpa-empty-data");
+        let red_dir = create_synthetic_install_dir("[3.9.12.15]", "WeChatWin.dll");
+        let yellow_dir = create_synthetic_install_dir("4.1.9.57", "Weixin.dll");
+
+        // 1. 尚无 xwechat_files 时，红灯仍报 VERSION_BLOCKED（而非 ENV_UNREADY），0 次调用取钥器
+        let capturer_unused = CountingCapturer::ok("0123456789abcdef".repeat(4).as_str());
+        let red_err = capture_windows_db_key_with_account_wait(
+            &CaptureWindowsKeyRequest {
+                install_dir: Some(red_dir.to_string_lossy().to_string()),
+                data_dir: Some(empty_data.to_string_lossy().to_string()),
+                yellow_risk_acknowledged: true,
+                ..Default::default()
+            },
+            &store,
+            &capturer_unused,
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert_eq!(red_err.code, "VERSION_BLOCKED");
+        assert_eq!(red_err.state, RuntimeReadinessState::VersionGated);
+        assert_eq!(capturer_unused.calls(), 0);
+
+        // 2. 尚无 xwechat_files 时，黄灯取消仍报 USER_CANCELLED（而非 ENV_UNREADY），0 次调用取钥器
+        let cancel_err = capture_windows_db_key_with_account_wait(
+            &CaptureWindowsKeyRequest {
+                install_dir: Some(yellow_dir.to_string_lossy().to_string()),
+                data_dir: Some(empty_data.to_string_lossy().to_string()),
+                user_cancelled: true,
+                ..Default::default()
+            },
+            &store,
+            &capturer_unused,
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert_eq!(cancel_err.code, "USER_CANCELLED");
+        assert_eq!(cancel_err.state, RuntimeReadinessState::VersionGated);
+        assert_eq!(capturer_unused.calls(), 0);
+
+        // 3. 多账号场景：字母序第 1 个账号用假密钥（无法被捕获密钥解开），第 2 个账号可被捕获密钥解开 → 自动匹配第 2 个账号
+        let multi_root = TestDir::new("xpa-multi-acct");
+        let fx_second = Fixture::new(&multi_root, "wxid_bob_2222");
+        fx_second.session_db(&[SessionSpec {
+            username: "wxid_alice",
+            summary: "第二账号会话",
+            last_timestamp: 1_700_000_500,
+            unread: 0,
+            last_msg_type: 1,
+        }]);
+        // 在字母序更靠前的位置放置另一个账号的占位加密 session.db（随机/不同密文，不能用 fx_second 的密钥打开）
+        let first_session = multi_root
+            .join("wxid_alice_1111")
+            .join("db_storage")
+            .join("session")
+            .join("session.db");
+        std::fs::create_dir_all(first_session.parent().unwrap()).unwrap();
+        std::fs::write(&first_session, vec![0xa5u8; 4096]).unwrap();
+
+        let multi_capturer = CountingCapturer::ok(&fx_second.key_hex());
+        let matched = capture_windows_db_key_with_account_wait(
+            &CaptureWindowsKeyRequest {
+                install_dir: Some(yellow_dir.to_string_lossy().to_string()),
+                data_dir: Some(multi_root.to_string_lossy().to_string()),
+                yellow_risk_acknowledged: true,
+                ..Default::default()
+            },
+            &store,
+            &multi_capturer,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert_eq!(matched.account_id, "wxid_bob_2222");
+        assert_eq!(matched.state, RuntimeReadinessState::Ready);
+
+        // 4. B5 离线重启：黄灯 4.1.9.57 已存有效密钥后，不传 yellow_risk_acknowledged（模拟重启应用）仍返回 Ready 且保留 yellow 提示
+        let probe_after_restart = probe_windows_environment(
+            &WindowsEnvironmentProbeRequest {
+                install_dir: Some(yellow_dir.to_string_lossy().to_string()),
+                data_dir: Some(multi_root.to_string_lossy().to_string()),
+                account_id: Some("wxid_bob_2222".into()),
+                yellow_risk_acknowledged: false,
+                ..Default::default()
+            },
+            &store,
+        );
+        assert_eq!(probe_after_restart.state, RuntimeReadinessState::Ready);
+        assert_eq!(
+            probe_after_restart.version_gate.level,
+            VersionGateLevel::Yellow
+        );
+        assert!(!probe_after_restart.process_touched);
+
+        // 5. 干净机首次登录：调用取钥时 data_dir 尚为空，在捕获得到密钥后微信才异步写入 session.db → 自动等齐并入库
+        struct FirstLoginCapturer {
+            root: PathBuf,
+        }
+        impl DbKeyCapturer for FirstLoginCapturer {
+            fn capture(&self, _pid: Option<u32>, _timeout: Duration) -> Result<String, CommandError> {
+                let target_root = self.root.clone();
+                // 构造真实加密库以拿到密钥，但通过后台线程 180ms 后再落盘，模拟真实首次登录延迟
+                let staging = TestDir::new("xpa-first-login-stage");
+                let fx = Fixture::new(&staging, "wxid_demo_9999");
+                fx.session_db(&[SessionSpec {
+                    username: "wxid_alice",
+                    summary: "首次登录初始化库",
+                    last_timestamp: 1_700_000_900,
+                    unread: 0,
+                    last_msg_type: 1,
+                }]);
+                let key = fx.key_hex();
+                let session_bytes = std::fs::read(
+                    fx.account_dir
+                        .join("db_storage")
+                        .join("session")
+                        .join("session.db"),
+                )
+                .unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(180));
+                    let dest = target_root
+                        .join("wxid_demo_9999")
+                        .join("db_storage")
+                        .join("session")
+                        .join("session.db");
+                    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                    std::fs::write(dest, session_bytes).unwrap();
+                });
+                Ok(key)
+            }
+        }
+
+        let fresh_root = TestDir::new("xpa-fresh-first-login");
+        let first_login_capturer = FirstLoginCapturer {
+            root: fresh_root.to_path_buf(),
+        };
+        let first_res = capture_windows_db_key_with_account_wait(
+            &CaptureWindowsKeyRequest {
+                install_dir: Some(yellow_dir.to_string_lossy().to_string()),
+                data_dir: Some(fresh_root.to_string_lossy().to_string()),
+                yellow_risk_acknowledged: true,
+                ..Default::default()
+            },
+            &store,
+            &first_login_capturer,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(first_res.account_id, "wxid_demo_9999");
+        assert_eq!(first_res.state, RuntimeReadinessState::Ready);
+        assert!(first_res.verified_offline);
     }
 }
