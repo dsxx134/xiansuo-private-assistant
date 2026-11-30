@@ -1,0 +1,528 @@
+import type {
+  ChatSession,
+  DemoAccountSummary,
+  MomentPost,
+} from "../types/assistant";
+import { DEMO_ARTWORK } from "./demoArtwork";
+
+/**
+ * 100% 虚构脱敏演示数据集（零真实微信号、零真实联系人姓名、零真实私信正文）。
+ * 用于 Windows / macOS 双端零依赖界面预览、前端单测与公开手册配图。
+ */
+export const DEMO_ACCOUNT: DemoAccountSummary = {
+  displayName: "林致远（演示账号）",
+  syntheticId: "wxid_demo_owner_01",
+  wechatVersion: "4.0.3.22",
+  platform: "windows",
+  dataDirHint: "本地只读目录（已脱敏，零明文落盘）",
+  totalContacts: 186,
+  totalGroups: 14,
+  totalMessages: 4280,
+  totalMoments: 128,
+  myMomentsCount: 64,
+  lastSyncedLabel: "刚刚完成本地只读自检",
+};
+
+export const DEMO_CHATS: ChatSession[] = [
+  {
+    id: "wxid_demo_friend_01",
+    name: "陈默 · 产品顾问",
+    subtitle: "高频单聊 · 咨询与共创",
+    kind: "friend",
+    tag: "核心潜客",
+    avatarInitials: "陈默",
+    avatarGradient: "from-teal-500 to-emerald-600",
+    messageCount: 342,
+    lastTime: "今天 10:28",
+    lastPreview: "刚照着目录整理完 6 个月朋友圈，AI 写的初稿终于像我本人语气了。",
+    recommendedForExport: true,
+    messages: [
+      {
+        id: "m-101",
+        senderRole: "peer",
+        senderName: "陈默 · 产品顾问",
+        timeLabel: "11-26 09:42",
+        content:
+          "我平时积累了不少客户沟通记录，但每次写朋友圈还是对着空白屏幕发呆，总怕把私域数据传到云端不安全。",
+      },
+      {
+        id: "m-102",
+        senderRole: "me",
+        senderName: "林致远（我）",
+        timeLabel: "11-26 09:46",
+        content:
+          "完全理解，所以我们坚持 100% 本地离线只读，不修改微信原文件也不上传任何云端服务器，你只勾选想整理的几十位高频单聊就行。",
+        quote: {
+          sender: "陈默 · 产品顾问",
+          snippet: "总怕把私域数据传到云端不安全",
+        },
+      },
+      {
+        id: "m-103",
+        senderRole: "peer",
+        senderName: "陈默 · 产品顾问",
+        timeLabel: "11-26 10:15",
+        content: "这是我昨晚整理的目录截图，按五目录放进 WorkBuddy 之后结构特别清楚。",
+        image: {
+          id: "chat-img-1",
+          title: "WorkBuddy 五目录整理示例",
+          caption: "演示脱敏图片 · 01_原始微信资产 到 05_每周运营与复盘",
+          dataUri: DEMO_ARTWORK.workbuddyFolder,
+        },
+      },
+      {
+        id: "m-104",
+        senderRole: "me",
+        senderName: "林致远（我）",
+        timeLabel: "11-26 10:21",
+        content:
+          "太棒了！之后每周只需要花 5 分钟跑一次「每周增量导出」，把最新动态放进每周增量目录，你的 AI 个人分身就会越用越懂你。",
+      },
+      {
+        id: "m-105",
+        senderRole: "peer",
+        senderName: "陈默 · 产品顾问",
+        timeLabel: "今天 10:28",
+        content: "刚照着目录整理完 6 个月朋友圈，AI 写的初稿终于像我本人语气了。",
+      },
+    ],
+  },
+  {
+    id: "wxid_demo_friend_02",
+    name: "周岚 · 品牌主理人",
+    subtitle: "高频单聊 · 线下沙龙伙伴",
+    kind: "friend",
+    tag: "A 类客户",
+    avatarInitials: "周岚",
+    avatarGradient: "from-sky-500 to-indigo-600",
+    messageCount: 218,
+    lastTime: "昨天 19:14",
+    lastPreview: "苹果电脑端开完完全磁盘访问权限后直接亮绿灯了，体验很顺。",
+    recommendedForExport: true,
+    messages: [
+      {
+        id: "m-201",
+        senderRole: "peer",
+        senderName: "周岚 · 品牌主理人",
+        timeLabel: "11-25 14:10",
+        content:
+          "我是 MacBook 用户，之前试过命令行工具实在看不懂，这套界面有没有图文引导一步步点？",
+      },
+      {
+        id: "m-202",
+        senderRole: "me",
+        senderName: "林致远（我）",
+        timeLabel: "11-25 14:13",
+        content:
+          "有的！Mac 端首页直接给了 3 步「完全磁盘访问权限」图形向导，点按钮就能直达系统设置，勾选后自动检测亮绿灯，全程零命令行。",
+      },
+      {
+        id: "m-203",
+        senderRole: "peer",
+        senderName: "周岚 · 品牌主理人",
+        timeLabel: "昨天 19:14",
+        content: "苹果电脑端开完完全磁盘访问权限后直接亮绿灯了，体验很顺。",
+        image: {
+          id: "chat-img-2",
+          title: "潜客分层与跟进清单",
+          caption: "演示脱敏图片 · A/B/C/D 四档潜客自然破冰卡片",
+          dataUri: DEMO_ARTWORK.mindmapBoard,
+        },
+      },
+    ],
+  },
+  {
+    id: "wxid_demo_friend_03",
+    name: "陆川 · 咨询创始人",
+    subtitle: "高频单聊 · 复盘交流",
+    kind: "friend",
+    tag: "内容共创",
+    avatarInitials: "陆川",
+    avatarGradient: "from-amber-500 to-orange-600",
+    messageCount: 164,
+    lastTime: "11-27 16:40",
+    lastPreview: "九宫格原图直接按月归档成 Markdown，找历史案例快了十倍。",
+    recommendedForExport: true,
+    messages: [
+      {
+        id: "m-301",
+        senderRole: "peer",
+        senderName: "陆川 · 咨询创始人",
+        timeLabel: "11-27 16:32",
+        content: "老朋友圈里以前发过几十篇客户交付案例，现在翻手机要划半小时。",
+      },
+      {
+        id: "m-302",
+        senderRole: "me",
+        senderName: "林致远（我）",
+        timeLabel: "11-27 16:36",
+        content:
+          "在「朋友圈」栏选「我的朋友圈」加日期区间，九宫格高清原图和文字会一起按月汇总，本地没缓存且失效的旧图也会诚实标出来，不糊弄。",
+      },
+      {
+        id: "m-303",
+        senderRole: "peer",
+        senderName: "陆川 · 咨询创始人",
+        timeLabel: "11-27 16:40",
+        content: "九宫格原图直接按月归档成 Markdown，找历史案例快了十倍。",
+      },
+    ],
+  },
+  {
+    id: "wxid_demo_friend_04",
+    name: "苏禾 · 独立设计师",
+    subtitle: "单聊 · 审美与排版反馈",
+    kind: "friend",
+    tag: "同行交流",
+    avatarInitials: "苏禾",
+    avatarGradient: "from-rose-500 to-pink-600",
+    messageCount: 95,
+    lastTime: "11-24 11:05",
+    lastPreview: "深色磨砂主题晚上看很舒服，文字对比度清晰不刺眼。",
+    recommendedForExport: false,
+    messages: [
+      {
+        id: "m-401",
+        senderRole: "peer",
+        senderName: "苏禾 · 独立设计师",
+        timeLabel: "11-24 11:05",
+        content: "深色磨砂主题晚上看很舒服，文字对比度清晰不刺眼。",
+      },
+      {
+        id: "m-402",
+        senderRole: "me",
+        senderName: "林致远（我）",
+        timeLabel: "11-24 11:09",
+        content: "收到，我们左侧四栏专门留足了呼吸感，白天浅色磨砂、晚上深色磨砂一键切换。",
+      },
+    ],
+  },
+  {
+    id: "wxid_demo_friend_05",
+    name: "许明 · 供应链伙伴",
+    subtitle: "单聊 · 日常协作",
+    kind: "friend",
+    tag: "合作伙伴",
+    avatarInitials: "许明",
+    avatarGradient: "from-violet-500 to-purple-600",
+    messageCount: 74,
+    lastTime: "11-21 15:20",
+    lastPreview: "下周二杭州茶室见，顺便带样品过来聊。",
+    recommendedForExport: false,
+    messages: [
+      {
+        id: "m-501",
+        senderRole: "peer",
+        senderName: "许明 · 供应链伙伴",
+        timeLabel: "11-21 15:20",
+        content: "下周二杭州茶室见，顺便带样品过来聊。",
+      },
+    ],
+  },
+  {
+    id: "wxid_demo_group_01",
+    name: "杭州 AI 私域共创群（演示）",
+    subtitle: "48 位群成员 · 默认不自动勾选",
+    kind: "group",
+    tag: "共创群",
+    avatarInitials: "共创",
+    avatarGradient: "from-emerald-600 to-teal-700",
+    messageCount: 812,
+    memberCount: 48,
+    lastTime: "今天 09:55",
+    lastPreview: "林致远：新伙伴可以先用「10 分钟脱敏样例体验包」跑一遍全流程。",
+    recommendedForExport: false,
+    messages: [
+      {
+        id: "m-601",
+        senderRole: "peer",
+        senderName: "周岚 · 品牌主理人",
+        timeLabel: "今天 09:48",
+        content: "提醒大家导出前只勾选精选单聊对象就好，不用把所有私密会话和闲聊群全导进去。",
+      },
+      {
+        id: "m-602",
+        senderRole: "me",
+        senderName: "林致远（我）",
+        timeLabel: "今天 09:55",
+        content:
+          "没错，工具默认就做了防误选保护，新伙伴可以先用「10 分钟脱敏样例体验包」跑一遍全流程。",
+      },
+    ],
+  },
+  {
+    id: "wxid_demo_group_02",
+    name: "周末读书与内容打卡群（演示）",
+    subtitle: "26 位群成员 · 默认不自动勾选",
+    kind: "group",
+    tag: "打卡群",
+    avatarInitials: "读书",
+    avatarGradient: "from-cyan-600 to-sky-700",
+    messageCount: 420,
+    memberCount: 26,
+    lastTime: "11-22 21:10",
+    lastPreview: "陈默：本周金句已汇总完毕，准备转成下周素材卡片。",
+    recommendedForExport: false,
+    messages: [
+      {
+        id: "m-701",
+        senderRole: "peer",
+        senderName: "陈默 · 产品顾问",
+        timeLabel: "11-22 21:10",
+        content: "本周金句已汇总完毕，准备转成下周素材卡片。",
+      },
+    ],
+  },
+];
+
+export const DEMO_MOMENTS: MomentPost[] = [
+  {
+    id: "moment-demo-01",
+    authorId: "wxid_demo_owner_01",
+    authorName: "林致远（演示账号）",
+    authorRole: "me",
+    avatarInitials: "致远",
+    avatarGradient: "from-teal-600 to-emerald-600",
+    dateIso: "2026-11-26",
+    timeLabel: "2026-11-26 20:18",
+    location: "杭州 · 西湖区共创空间",
+    content:
+      "把过去 12 个月的真实朋友圈和 40 位老客户深度单聊，全部在本地离线整理进个人知识库。不靠模板堆砌，也不上传任何云端数据，30 分钟跑出真正像自己说话的 AI 分身与每周内容节奏。九张图记录这次从 0 到 1 的实战复盘。",
+    tags: ["实战复盘", "AI 个人分身", "本地离线"],
+    media: [
+      {
+        id: "mm-101",
+        title: "杭州私域共创晨会",
+        caption: "01/09 · 线下共创现场与需求梳理",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.salonOpening,
+      },
+      {
+        id: "mm-102",
+        title: "个人 AI 私域三步飞轮",
+        caption: "02/09 · 本地沉淀 → 资产提炼 → 每周回流",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.whiteboardFlow,
+      },
+      {
+        id: "mm-103",
+        title: "AI 个人分身语气卡片",
+        caption: "03/09 · 5 分钟真人语气校准样本",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.personaNotes,
+      },
+      {
+        id: "mm-104",
+        title: "WorkBuddy 五目录结构",
+        caption: "04/09 · 01_原始微信资产 到 05_每周运营与复盘",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.workbuddyFolder,
+      },
+      {
+        id: "mm-105",
+        title: "早起 30 分钟内容梳理",
+        caption: "05/09 · 固定每周一次轻量化复盘节奏",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.morningCoffee,
+      },
+      {
+        id: "mm-106",
+        title: "连续四周互动稳步回升",
+        caption: "06/09 · 真实故事 + 干货方法均衡配比",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.weeklyMetrics,
+      },
+      {
+        id: "mm-107",
+        title: "本周精读与案例拆解",
+        caption: "07/09 · 从客户高频提问提炼公开选题",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.readingList,
+      },
+      {
+        id: "mm-108",
+        title: "钱塘江晚风与日落",
+        caption: "08/09 · 保持生活气息，私域才有人味",
+        source: "cloud_fallback",
+        dataUri: DEMO_ARTWORK.eveningCity,
+      },
+      {
+        id: "mm-109",
+        title: "每周 30 分钟运营检查表",
+        caption: "09/09 · 每周增量导出 5 分钟不堆积",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.deliveryChecklist,
+      },
+    ],
+    likes: ["陈默 · 产品顾问", "周岚 · 品牌主理人", "陆川 · 咨询创始人", "苏禾 · 独立设计师"],
+    comments: [
+      {
+        id: "c-101",
+        author: "陈默 · 产品顾问",
+        text: "第 4 张的五目录结构太省心了，照着搭完半小时就跑通了个人素材库。",
+      },
+      {
+        id: "c-102",
+        author: "林致远（演示账号）",
+        replyTo: "陈默 · 产品顾问",
+        text: "后续每周用增量导出就好，历史记录不会被覆盖。",
+      },
+    ],
+  },
+  {
+    id: "moment-demo-02",
+    authorId: "wxid_demo_owner_01",
+    authorName: "林致远（演示账号）",
+    authorRole: "me",
+    avatarInitials: "致远",
+    avatarGradient: "from-teal-600 to-emerald-600",
+    dateIso: "2026-11-18",
+    timeLabel: "2026-11-18 17:45",
+    location: "杭州 · 龙井茶室",
+    content:
+      "今天和三位创业者深聊了 2 小时，发现大家卡住的都不是不会写提示词，而是历史素材散落在聊天记录和朋友圈里找不到。本条动态第 4 张图模拟「本地无缓存且原链接已过期」的诚实占位提示。",
+    tags: ["客户访谈", "诚实占位示例"],
+    media: [
+      {
+        id: "mm-201",
+        title: "茶室深度复盘对谈",
+        caption: "01/04 · 提炼客户真实决策顾虑",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.teaMeeting,
+      },
+      {
+        id: "mm-202",
+        title: "12 月内容排期节奏",
+        caption: "02/04 · 故事、方法、案例、反馈四类均衡",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.sprintCalendar,
+      },
+      {
+        id: "mm-203",
+        title: "潜客分层与自然破冰",
+        caption: "03/04 · 不群发打扰，按真实需求跟进",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.mindmapBoard,
+      },
+      {
+        id: "mm-204",
+        title: "早期手绘白板照片（历史缓存已清理）",
+        caption: "已自动记录至 manifest.json 缺失媒体清单",
+        source: "unavailable",
+        unavailableReason: "本地未缓存且原链接已失效",
+      },
+    ],
+    likes: ["周岚 · 品牌主理人", "陆川 · 咨询创始人"],
+    comments: [
+      {
+        id: "c-201",
+        author: "周岚 · 品牌主理人",
+        text: "找不到原图时如实提示并记进清单，比静默漏图安心多了。",
+      },
+    ],
+  },
+  {
+    id: "moment-demo-03",
+    authorId: "wxid_demo_friend_01",
+    authorName: "陈默 · 产品顾问",
+    authorRole: "friend",
+    avatarInitials: "陈默",
+    avatarGradient: "from-teal-500 to-emerald-600",
+    dateIso: "2026-11-12",
+    timeLabel: "2026-11-12 11:30",
+    location: "上海 · 静安区",
+    content:
+      "周末把近半年高价值单聊沉淀成了用户画像卡片，终于不用靠脑子记每位老客户上次聊到哪一步了。",
+    tags: ["用户画像", "私域整理"],
+    media: [
+      {
+        id: "mm-301",
+        title: "潜客分层图谱",
+        caption: "演示脱敏配图 · 痛点归类与跟进节奏",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.mindmapBoard,
+      },
+      {
+        id: "mm-302",
+        title: "交付检查清单",
+        caption: "演示脱敏配图 · 每周 30 分钟复盘",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.deliveryChecklist,
+      },
+      {
+        id: "mm-303",
+        title: "互动趋势回升",
+        caption: "演示脱敏配图 · 连续 4 周自然咨询变化",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.weeklyMetrics,
+      },
+    ],
+    likes: ["林致远（演示账号）", "苏禾 · 独立设计师"],
+    comments: [],
+  },
+  {
+    id: "moment-demo-04",
+    authorId: "wxid_demo_friend_02",
+    authorName: "周岚 · 品牌主理人",
+    authorRole: "friend",
+    avatarInitials: "周岚",
+    avatarGradient: "from-sky-500 to-indigo-600",
+    dateIso: "2026-10-28",
+    timeLabel: "2026-10-28 09:15",
+    location: "杭州 · 滨江",
+    content:
+      "早起把 12 月品牌内容排期和线下沙龙素材整理好了，离线工具不联网也能翻旧图的感觉真踏实。",
+    tags: ["内容排期", "Mac 体验"],
+    media: [
+      {
+        id: "mm-401",
+        title: "12 月排期日历",
+        caption: "演示脱敏配图 · 内容与沙龙双线节奏",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.sprintCalendar,
+      },
+    ],
+    likes: ["林致远（演示账号）", "陈默 · 产品顾问"],
+    comments: [],
+  },
+  {
+    id: "moment-demo-05",
+    authorId: "wxid_demo_owner_01",
+    authorName: "林致远（演示账号）",
+    authorRole: "me",
+    avatarInitials: "致远",
+    avatarGradient: "from-teal-600 to-emerald-600",
+    dateIso: "2026-09-15",
+    timeLabel: "2026-09-15 21:05",
+    location: "杭州",
+    content:
+      "做开源工具最看重三件事：协议干净透明、绝不偷偷上传用户数据、非技术伙伴点几下鼠标就能跑通。",
+    tags: ["产品初心", "MIT 开源"],
+    media: [
+      {
+        id: "mm-501",
+        title: "精读与架构随笔",
+        caption: "演示脱敏配图 · 极简克制的工具美学",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.readingList,
+      },
+      {
+        id: "mm-502",
+        title: "西湖晨光笔记",
+        caption: "演示脱敏配图 · 长期主义的私域积累",
+        source: "local_cache",
+        dataUri: DEMO_ARTWORK.salonOpening,
+      },
+    ],
+    likes: ["陆川 · 咨询创始人", "苏禾 · 独立设计师", "周岚 · 品牌主理人"],
+    comments: [],
+  },
+];
+
+export const DEFAULT_SELECTED_CHAT_IDS: string[] = DEMO_CHATS.filter(
+  (session) => session.recommendedForExport
+).map((session) => session.id);
+
+export const DEFAULT_SELECTED_MOMENT_IDS: string[] = DEMO_MOMENTS.filter(
+  (post) => post.authorRole === "me"
+).map((post) => post.id);

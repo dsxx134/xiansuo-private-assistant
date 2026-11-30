@@ -1,25 +1,48 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
   color-scheme: light;
-  --xpa-bg: #f4f6f9;
-  --xpa-surface: rgba(255, 255, 255, 0.78);
-  --xpa-surface-strong: rgba(255, 255, 255, 0.94);
-  --xpa-border: rgba(15, 23, 42, 0.08);
+  --xpa-bg: #edf2f7;
+  --xpa-bg-mesh-1: rgba(20, 184, 166, 0.14);
+  --xpa-bg-mesh-2: rgba(56, 189, 248, 0.12);
+  --xpa-bg-mesh-3: rgba(16, 185, 129, 0.08);
+  --xpa-sidebar: rgba(255, 255, 255, 0.72);
+  --xpa-surface: rgba(255, 255, 255, 0.74);
+  --xpa-surface-strong: rgba(255, 255, 255, 0.9);
+  --xpa-surface-subtle: rgba(241, 245, 249, 0.72);
+  --xpa-border: rgba(15, 23, 42, 0.09);
+  --xpa-border-strong: rgba(15, 23, 42, 0.16);
   --xpa-text: #0f172a;
-  --xpa-muted: #475569;
+  --xpa-text-secondary: #334155;
+  --xpa-muted: #64748b;
   --xpa-accent: #0f766e;
+  --xpa-accent-soft: rgba(15, 118, 110, 0.11);
+  --xpa-shadow: 0 10px 30px -14px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --xpa-bubble-me: linear-gradient(135deg, #0f766e 0%, #0d9488 100%);
+  --xpa-bubble-peer: rgba(255, 255, 255, 0.92);
 }
 
 .dark {
   color-scheme: dark;
-  --xpa-bg: #0b1120;
-  --xpa-surface: rgba(15, 23, 42, 0.72);
-  --xpa-surface-strong: rgba(30, 41, 59, 0.88);
+  --xpa-bg: #080e1c;
+  --xpa-bg-mesh-1: rgba(20, 184, 166, 0.16);
+  --xpa-bg-mesh-2: rgba(59, 130, 246, 0.12);
+  --xpa-bg-mesh-3: rgba(16, 185, 129, 0.1);
+  --xpa-sidebar: rgba(15, 23, 42, 0.78);
+  --xpa-surface: rgba(15, 23, 42, 0.68);
+  --xpa-surface-strong: rgba(30, 41, 59, 0.82);
+  --xpa-surface-subtle: rgba(30, 41, 59, 0.56);
   --xpa-border: rgba(148, 163, 184, 0.16);
+  --xpa-border-strong: rgba(148, 163, 184, 0.28);
   --xpa-text: #f1f5f9;
+  --xpa-text-secondary: #cbd5e1;
   --xpa-muted: #94a3b8;
   --xpa-accent: #2dd4bf;
+  --xpa-accent-soft: rgba(45, 212, 191, 0.14);
+  --xpa-shadow: 0 16px 36px -16px rgba(2, 6, 23, 0.65), 0 1px 2px rgba(2, 6, 23, 0.45);
+  --xpa-bubble-me: linear-gradient(135deg, #0f766e 0%, #115e59 100%);
+  --xpa-bubble-peer: rgba(30, 41, 59, 0.92);
 }
 
 html,
@@ -30,7 +53,57 @@ body,
   padding: 0;
   background-color: var(--xpa-bg);
   color: var(--xpa-text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei",
+  font-family: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", -apple-system, BlinkMacSystemFont,
     sans-serif;
   -webkit-font-smoothing: antialiased;
+  font-feature-settings: "tnum" 1;
+}
+
+.xpa-canvas {
+  background-color: var(--xpa-bg);
+  background-image:
+    radial-gradient(64% 58% at 12% 8%, var(--xpa-bg-mesh-1), transparent 72%),
+    radial-gradient(54% 48% at 88% 12%, var(--xpa-bg-mesh-2), transparent 70%),
+    radial-gradient(58% 48% at 72% 92%, var(--xpa-bg-mesh-3), transparent 74%);
+}
+
+.xpa-glass {
+  background-color: var(--xpa-surface);
+  border: 1px solid var(--xpa-border);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: var(--xpa-shadow);
+}
+
+.xpa-glass-strong {
+  background-color: var(--xpa-surface-strong);
+  border: 1px solid var(--xpa-border);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  box-shadow: var(--xpa-shadow);
+}
+
+.xpa-sidebar-glass {
+  background-color: var(--xpa-sidebar);
+  border-right: 1px solid var(--xpa-border);
+  backdrop-filter: blur(22px) saturate(155%);
+  -webkit-backdrop-filter: blur(22px) saturate(155%);
+}
+
+.xpa-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.xpa-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.xpa-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.28);
+  border-radius: 9999px;
+}
+
+.xpa-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(100, 116, 139, 0.48);
 }

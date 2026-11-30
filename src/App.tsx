@@ -1,61 +1,143 @@
-import { useCallback, useEffect, useState } from "react";
-import * as Separator from "@radix-ui/react-separator";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import {
   type CommandError,
   type EngineCapabilities,
   type HealthCheckResponse,
+  type RuntimeCheckInput,
+  type RuntimeEvaluation,
   type RuntimeReadinessState,
+  evaluateRuntimeState,
   getEngineCapabilities,
   healthCheck,
   isCommandError,
   isTauriRuntime,
   validateSessionRequest,
 } from "./lib/ipc";
+import {
+  DEMO_VALID_KEY_HEX,
+  evaluateLocalRuntimeState,
+  parseInitialUiPreset,
+} from "./lib/demoScene";
+import {
+  DEFAULT_SELECTED_CHAT_IDS,
+  DEFAULT_SELECTED_MOMENT_IDS,
+  DEMO_ACCOUNT,
+  DEMO_CHATS,
+  DEMO_MOMENTS,
+} from "./data/demoData";
+import type {
+  LightboxImageItem,
+  NavSection,
+  PlatformTarget,
+} from "./types/assistant";
+import { Sidebar } from "./components/Sidebar";
+import { OverviewView } from "./components/OverviewView";
+import { ChatsView } from "./components/ChatsView";
+import { MomentsView } from "./components/MomentsView";
+import { ExportView } from "./components/ExportView";
+import { ImageLightbox } from "./components/ImageLightbox";
 
-type NavSection = "overview" | "chats" | "moments" | "export";
+function buildScenarioInput(params: {
+  platform: PlatformTarget;
+  state: RuntimeReadinessState;
+  versionSubMode: "red" | "yellow";
+  yellowRiskAcknowledged: boolean;
+  customKeyHex?: string;
+}): RuntimeCheckInput {
+  const { platform, state, versionSubMode, yellowRiskAcknowledged, customKeyHex } = params;
 
-const STATE_LABELS: Record<
-  RuntimeReadinessState,
-  { title: string; badgeClass: string; hint: string }
-> = {
-  env_unready: {
-    title: "环境未就绪",
-    badgeClass: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
-    hint: "未检测到微信数据目录或尚未授予磁盘只读访问权限。",
-  },
-  version_gated: {
-    title: "版本安全拦截",
-    badgeClass: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
-    hint: "命中微信版本红/黄灯门禁，已暂停敏感读取动作。",
-  },
-  key_missing_or_invalid: {
-    title: "缺少有效密钥",
-    badgeClass: "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30",
-    hint: "需完成一次取钥或导入本地 64 位只读密钥文件。",
-  },
-  ready: {
-    title: "只读连接就绪",
-    badgeClass: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
-    hint: "可离线浏览聊天记录、朋友圈九宫格并导出 WorkBuddy 资产包。",
-  },
-};
+  if (state === "env_unready") {
+    return {
+      platform,
+      dataDirExists: platform === "macos",
+      fullDiskAccessGranted: platform !== "macos",
+      wechatVersion: platform === "windows" ? "4.0.3.22" : null,
+      yellowRiskAcknowledged: false,
+      dbKeyHex: null,
+    };
+  }
 
-const NAV_ITEMS: Array<{ value: NavSection; label: string; caption: string }> = [
-  { value: "overview", label: "概览", caption: "环境体检与只读保障" },
-  { value: "chats", label: "聊天记录", caption: "切片 4 接入会话检索" },
-  { value: "moments", label: "朋友圈", caption: "切片 4 接入九宫格预览" },
-  { value: "export", label: "导出任务", caption: "切片 5 接入 WorkBuddy 包" },
-];
+  if (state === "version_gated") {
+    return {
+      platform: "windows",
+      dataDirExists: true,
+      fullDiskAccessGranted: true,
+      wechatVersion: versionSubMode === "red" ? "3.9.12.15" : "4.2.0.1",
+      yellowRiskAcknowledged: false,
+      dbKeyHex: DEMO_VALID_KEY_HEX,
+    };
+  }
+
+  if (state === "key_missing_or_invalid") {
+    return {
+      platform,
+      dataDirExists: true,
+      fullDiskAccessGranted: true,
+      wechatVersion: platform === "windows" ? "4.0.3.22" : null,
+      yellowRiskAcknowledged: false,
+      dbKeyHex: customKeyHex ?? null,
+    };
+  }
+
+  return {
+    platform,
+    dataDirExists: true,
+    fullDiskAccessGranted: true,
+    wechatVersion:
+      platform === "windows" ? (yellowRiskAcknowledged ? "4.2.0.1" : "4.0.3.22") : null,
+    yellowRiskAcknowledged,
+    dbKeyHex: customKeyHex ?? DEMO_VALID_KEY_HEX,
+  };
+}
 
 export function App() {
-  const [darkMode, setDarkMode] = useState(false);
-  const [activeTab, setActiveTab] = useState<NavSection>("overview");
+  const initialPreset = useMemo(() => {
+    const search = typeof window !== "undefined" ? window.location.search : "";
+    return parseInitialUiPreset(search, "windows");
+  }, []);
+
+  const [darkMode, setDarkMode] = useState<boolean>(initialPreset.darkMode);
+  const [activeTab, setActiveTab] = useState<NavSection>(initialPreset.activeTab);
+  const [demoMode, setDemoMode] = useState<boolean>(initialPreset.demoMode);
+  const [platform, setPlatform] = useState<PlatformTarget>(initialPreset.platform);
+  const [demoState, setDemoState] = useState<RuntimeReadinessState>(initialPreset.demoState);
+  const [versionSubMode, setVersionSubMode] = useState<"red" | "yellow">(
+    initialPreset.versionSubMode
+  );
+  const [yellowRiskAcknowledged, setYellowRiskAcknowledged] = useState<boolean>(false);
+  const [demoCustomKey, setDemoCustomKey] = useState<string | undefined>(undefined);
+
   const [health, setHealth] = useState<HealthCheckResponse | null>(null);
   const [capabilities, setCapabilities] = useState<EngineCapabilities | null>(null);
-  const [ipcNotice, setIpcNotice] = useState<string>("正在连接桌面宿主内核…");
+  const [demoEvaluation, setDemoEvaluation] = useState<RuntimeEvaluation>(() =>
+    evaluateLocalRuntimeState(
+      buildScenarioInput({
+        platform: initialPreset.platform,
+        state: initialPreset.demoState,
+        versionSubMode: initialPreset.versionSubMode,
+        yellowRiskAcknowledged: false,
+      })
+    )
+  );
+  const [ipcNotice, setIpcNotice] = useState<string>(
+    initialPreset.demoMode
+      ? "当前为脱敏演示数据模式（100% 本地虚拟样例，零真实隐私）"
+      : "正在连接本机桌面只读内核…"
+  );
   const [lastRejection, setLastRejection] = useState<CommandError | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<boolean>(false);
+
+  const [selectedChatIds, setSelectedChatIds] = useState<Set<string>>(
+    () => new Set(DEFAULT_SELECTED_CHAT_IDS)
+  );
+  const [selectedMomentIds, setSelectedMomentIds] = useState<Set<string>>(
+    () => new Set(DEFAULT_SELECTED_MOMENT_IDS)
+  );
+  const [exportRunning, setExportRunning] = useState<boolean>(false);
+
+  const [lightboxItems, setLightboxItems] = useState<LightboxImageItem[]>([]);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
@@ -63,7 +145,11 @@ export function App() {
 
   const refreshHealth = useCallback(async () => {
     if (!isTauriRuntime()) {
-      setIpcNotice("当前为纯浏览器预览模式（未挂载 Tauri 桌面宿主）。");
+      setIpcNotice(
+        demoMode
+          ? "当前为脱敏演示数据模式（纯前端零依赖预览，零云端上传）"
+          : "当前为纯浏览器预览模式（未挂载桌面内核，可开启演示脱敏数据完整体验）"
+      );
       return;
     }
     setBusy(true);
@@ -71,39 +157,176 @@ export function App() {
       const [h, caps] = await Promise.all([healthCheck(), getEngineCapabilities()]);
       setHealth(h);
       setCapabilities(caps);
-      setIpcNotice(`已连通桌面内核 v${h.appVersion}（${h.platform}/${h.arch} · 只读模式）`);
+      setIpcNotice(
+        `已连通本机桌面只读内核 v${h.appVersion}（${h.platform}/${h.arch} · 100% 本地只读）`
+      );
     } catch (err) {
       setIpcNotice(`自检调用异常：${String(err)}`);
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [demoMode]);
 
   useEffect(() => {
     void refreshHealth();
   }, [refreshHealth]);
 
+  const syncScenarioEvaluation = useCallback(
+    async (params: {
+      nextPlatform: PlatformTarget;
+      nextState: RuntimeReadinessState;
+      nextVersionSubMode: "red" | "yellow";
+      nextYellowAck: boolean;
+      nextCustomKey?: string;
+    }) => {
+      const input = buildScenarioInput({
+        platform: params.nextPlatform,
+        state: params.nextState,
+        versionSubMode: params.nextVersionSubMode,
+        yellowRiskAcknowledged: params.nextYellowAck,
+        customKeyHex: params.nextCustomKey,
+      });
+
+      if (isTauriRuntime()) {
+        try {
+          const remoteEval = await evaluateRuntimeState(input);
+          setDemoEvaluation(remoteEval);
+          return;
+        } catch {
+          // 降级为同构本地判定，保证演示预览不中断
+        }
+      }
+      setDemoEvaluation(evaluateLocalRuntimeState(input));
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!demoMode) return;
+    void syncScenarioEvaluation({
+      nextPlatform: platform,
+      nextState: demoState,
+      nextVersionSubMode: versionSubMode,
+      nextYellowAck: yellowRiskAcknowledged,
+      nextCustomKey: demoCustomKey,
+    });
+  }, [
+    demoCustomKey,
+    demoMode,
+    demoState,
+    platform,
+    syncScenarioEvaluation,
+    versionSubMode,
+    yellowRiskAcknowledged,
+  ]);
+
+  const handleToggleDemoMode = useCallback((next: boolean) => {
+    setDemoMode(next);
+    setLastRejection(null);
+    if (next) {
+      setIpcNotice("已切换至脱敏演示数据模式（100% 虚拟样例，零真实隐私泄露）");
+    } else if (!isTauriRuntime()) {
+      setIpcNotice("当前为纯浏览器预览模式（未挂载桌面内核，可开启演示脱敏数据完整体验）");
+    }
+  }, []);
+
+  const handleApplyDemoState = useCallback(
+    (targetState: RuntimeReadinessState) => {
+      setDemoMode(true);
+      setLastRejection(null);
+      setDemoCustomKey(undefined);
+      if (targetState === "version_gated") {
+        setPlatform("windows");
+        setYellowRiskAcknowledged(false);
+      }
+      setDemoState(targetState);
+    },
+    []
+  );
+
+  const handleChangePlatform = useCallback((nextPlatform: PlatformTarget) => {
+    setDemoMode(true);
+    setPlatform(nextPlatform);
+    setLastRejection(null);
+    if (nextPlatform === "macos" && demoState === "version_gated") {
+      setDemoState("env_unready");
+    }
+  }, [demoState]);
+
+  const handleChangeVersionSubMode = useCallback((mode: "red" | "yellow") => {
+    setDemoMode(true);
+    setPlatform("windows");
+    setVersionSubMode(mode);
+    setYellowRiskAcknowledged(false);
+    setDemoState("version_gated");
+  }, []);
+
+  const handleValidateKeySubmit = useCallback(
+    async (candidateKey: string) => {
+      setDemoMode(true);
+      const input = buildScenarioInput({
+        platform,
+        state: "key_missing_or_invalid",
+        versionSubMode,
+        yellowRiskAcknowledged: true,
+        customKeyHex: candidateKey,
+      });
+
+      if (isTauriRuntime()) {
+        try {
+          await validateSessionRequest(input);
+          setLastRejection(null);
+          setDemoCustomKey(candidateKey);
+          setDemoState("ready");
+          return;
+        } catch (err) {
+          if (isCommandError(err)) {
+            setLastRejection(err);
+          }
+          setDemoCustomKey(candidateKey);
+          setDemoState("key_missing_or_invalid");
+          return;
+        }
+      }
+
+      const localEval = evaluateLocalRuntimeState(input);
+      setDemoEvaluation(localEval);
+      if (localEval.state === "ready") {
+        setLastRejection(null);
+        setDemoCustomKey(candidateKey);
+        setDemoState("ready");
+      } else {
+        setDemoCustomKey(candidateKey);
+        setDemoState("key_missing_or_invalid");
+      }
+    },
+    [platform, versionSubMode]
+  );
+
   const handleTestGuardRejection = useCallback(async () => {
+    const blockedInput: RuntimeCheckInput = {
+      platform: "windows",
+      dataDirExists: false,
+      fullDiskAccessGranted: true,
+      wechatVersion: "3.9.12.15",
+      yellowRiskAcknowledged: false,
+      dbKeyHex: "invalid-key",
+    };
+
     if (!isTauriRuntime()) {
       setLastRejection({
         code: "ENV_UNREADY",
         state: "env_unready",
-        message: "纯浏览器预览无法直连本机 Rust 内核，请在 Tauri 桌面窗口中执行。",
+        message: "已拦截未就绪会话请求：未检测到本机微信数据目录，拒绝静默放行。",
         recoverable: true,
-        nextAction: "通过 Tauri 桌面端启动后再验证真实 IPC 拦截。",
+        nextAction: "完成本机环境探测与密钥校验后再连接，或使用脱敏演示模式预览。",
       });
       return;
     }
+
     setBusy(true);
     try {
-      await validateSessionRequest({
-        platform: "windows",
-        dataDirExists: false,
-        fullDiskAccessGranted: true,
-        wechatVersion: "3.9.12.15",
-        yellowRiskAcknowledged: false,
-        dbKeyHex: "invalid-key",
-      });
+      await validateSessionRequest(blockedInput);
     } catch (err) {
       if (isCommandError(err)) {
         setLastRejection(err);
@@ -115,239 +338,177 @@ export function App() {
     }
   }, []);
 
-  const currentState: RuntimeReadinessState = health?.state ?? "env_unready";
-  const badge = STATE_LABELS[currentState];
+  const handleToggleSelectChat = useCallback((id: string) => {
+    setSelectedChatIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSelectRecommendedChats = useCallback(() => {
+    setSelectedChatIds(new Set(DEFAULT_SELECTED_CHAT_IDS));
+  }, []);
+
+  const handleClearSelectedChats = useCallback(() => {
+    setSelectedChatIds(new Set());
+  }, []);
+
+  const handleToggleSelectMoment = useCallback((id: string) => {
+    setSelectedMomentIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleOpenLightbox = useCallback((items: LightboxImageItem[], index: number) => {
+    setLightboxItems(items);
+    setLightboxIndex(index);
+  }, []);
+
+  const handleCloseLightbox = useCallback(() => {
+    setLightboxIndex(null);
+  }, []);
+
+  const effectiveEvaluation: RuntimeEvaluation = useMemo(() => {
+    if (demoMode) {
+      return demoEvaluation;
+    }
+    if (health) {
+      return {
+        platform: health.platform,
+        state: health.state,
+        readOnlyMode: health.readOnlyMode,
+        summary: health.summary,
+        nextAction: health.nextAction,
+        checks: health.checks,
+      };
+    }
+    return evaluateLocalRuntimeState({
+      platform,
+      dataDirExists: false,
+      fullDiskAccessGranted: platform !== "macos",
+      wechatVersion: null,
+      yellowRiskAcknowledged: false,
+      dbKeyHex: null,
+    });
+  }, [demoEvaluation, demoMode, health, platform]);
+
+  const currentAccount = useMemo(
+    () => ({
+      ...DEMO_ACCOUNT,
+      platform,
+    }),
+    [platform]
+  );
 
   return (
     <Tabs.Root
       value={activeTab}
       onValueChange={(value) => setActiveTab(value as NavSection)}
       orientation="vertical"
-      className="flex h-screen w-screen overflow-hidden"
+      className="xpa-canvas flex h-screen w-screen overflow-hidden"
     >
-      {/* 左侧四栏导航 */}
-      <aside
-        className="flex w-60 shrink-0 flex-col justify-between border-r p-4 backdrop-blur-xl"
-        style={{
-          backgroundColor: "var(--xpa-surface)",
-          borderColor: "var(--xpa-border)",
-        }}
-      >
-        <div className="space-y-5">
-          <div className="flex items-center gap-3 px-2 pt-1">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-600 text-sm font-semibold text-white shadow-sm">
-              线
-            </div>
-            <div>
-              <h1 className="text-sm font-semibold tracking-tight">线索 AI 私域助手</h1>
-              <p className="text-xs" style={{ color: "var(--xpa-muted)" }}>
-                MIT 开源 · 纯本地只读
-              </p>
-            </div>
-          </div>
+      <Sidebar
+        activeTab={activeTab}
+        darkMode={darkMode}
+        onToggleDarkMode={setDarkMode}
+        demoMode={demoMode}
+        onToggleDemoMode={handleToggleDemoMode}
+        currentState={effectiveEvaluation.state}
+        selectedChatCount={selectedChatIds.size}
+        selectedMomentCount={selectedMomentIds.size}
+        exportRunning={exportRunning}
+      />
 
-          <Separator.Root
-            className="h-px w-full"
-            style={{ backgroundColor: "var(--xpa-border)" }}
+      <main className="xpa-scroll flex-1 overflow-y-auto p-5 lg:p-6">
+        <Tabs.Content value="overview" className="outline-none">
+          <OverviewView
+            demoMode={demoMode}
+            onEnableDemoMode={() => handleToggleDemoMode(true)}
+            platform={platform}
+            onChangePlatform={handleChangePlatform}
+            evaluation={effectiveEvaluation}
+            capabilities={capabilities}
+            account={currentAccount}
+            ipcNotice={ipcNotice}
+            busy={busy}
+            lastRejection={lastRejection}
+            versionSubMode={versionSubMode}
+            onChangeVersionSubMode={handleChangeVersionSubMode}
+            yellowRiskAcknowledged={yellowRiskAcknowledged}
+            onAcknowledgeYellowRisk={setYellowRiskAcknowledged}
+            onApplyDemoState={handleApplyDemoState}
+            onValidateKeySubmit={handleValidateKeySubmit}
+            onRefreshHealth={refreshHealth}
+            onTestGuardRejection={handleTestGuardRejection}
+            onNavigate={setActiveTab}
+            selectedChatCount={selectedChatIds.size}
+            selectedMomentCount={selectedMomentIds.size}
           />
+        </Tabs.Content>
 
-          <Tabs.List aria-label="主功能导航" className="flex flex-col gap-1.5">
-            {NAV_ITEMS.map((item) => (
-              <Tabs.Trigger
-                key={item.value}
-                value={item.value}
-                className="flex flex-col items-start rounded-xl px-3 py-2.5 text-left transition-colors data-[state=active]:bg-teal-600/12 data-[state=active]:text-teal-700 dark:data-[state=active]:text-teal-300 hover:bg-slate-500/8"
-              >
-                <span className="text-sm font-medium">{item.label}</span>
-                <span className="text-[11px]" style={{ color: "var(--xpa-muted)" }}>
-                  {item.caption}
-                </span>
-              </Tabs.Trigger>
-            ))}
-          </Tabs.List>
-        </div>
-
-        <div className="space-y-3">
-          <Separator.Root
-            className="h-px w-full"
-            style={{ backgroundColor: "var(--xpa-border)" }}
+        <Tabs.Content value="chats" className="h-full outline-none">
+          <ChatsView
+            demoMode={demoMode}
+            currentState={effectiveEvaluation.state}
+            sessions={DEMO_CHATS}
+            selectedChatIds={selectedChatIds}
+            onToggleSelectChat={handleToggleSelectChat}
+            onSelectRecommendedChats={handleSelectRecommendedChats}
+            onClearSelectedChats={handleClearSelectedChats}
+            onOpenLightbox={handleOpenLightbox}
+            onNavigate={setActiveTab}
+            onEnableDemoMode={() => handleToggleDemoMode(true)}
           />
-          <button
-            type="button"
-            onClick={() => setDarkMode((prev) => !prev)}
-            className="w-full rounded-xl border px-3 py-2 text-xs font-medium transition-colors hover:bg-slate-500/10"
-            style={{ borderColor: "var(--xpa-border)" }}
-          >
-            {darkMode ? "切换为浅色磨砂主题" : "切换为深色磨砂主题"}
-          </button>
-        </div>
-      </aside>
-
-      {/* 右侧主内容区 */}
-      <main className="flex-1 overflow-y-auto p-6">
-        <Tabs.Content value="overview" className="mx-auto max-w-4xl space-y-5 outline-none">
-          <header className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-xl font-semibold tracking-tight">本地运行环境概览</h2>
-              <p className="mt-1 text-sm" style={{ color: "var(--xpa-muted)" }}>
-                {ipcNotice}
-              </p>
-            </div>
-            <span
-              className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-medium ${badge.badgeClass}`}
-            >
-              {badge.title}（{currentState}）
-            </span>
-          </header>
-
-          <section
-            className="rounded-2xl border p-5 backdrop-blur-md"
-            style={{
-              backgroundColor: "var(--xpa-surface-strong)",
-              borderColor: "var(--xpa-border)",
-            }}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold">健康自检与四态门禁契约</h3>
-                <p className="mt-1 text-sm" style={{ color: "var(--xpa-muted)" }}>
-                  {health?.summary ?? badge.hint}
-                </p>
-                {health?.nextAction && (
-                  <p className="mt-1 text-xs text-teal-700 dark:text-teal-300">
-                    建议动作：{health.nextAction}
-                  </p>
-                )}
-              </div>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void refreshHealth()}
-                  className="rounded-xl bg-teal-600 px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                >
-                  重新自检
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleTestGuardRejection()}
-                  className="rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors hover:bg-slate-500/10 disabled:opacity-50"
-                  style={{ borderColor: "var(--xpa-border)" }}
-                >
-                  验证异常拦截
-                </button>
-              </div>
-            </div>
-
-            <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {(
-                [
-                  "env_unready",
-                  "version_gated",
-                  "key_missing_or_invalid",
-                  "ready",
-                ] as RuntimeReadinessState[]
-              ).map((stateKey) => {
-                const info = STATE_LABELS[stateKey];
-                const isActive = stateKey === currentState;
-                return (
-                  <div
-                    key={stateKey}
-                    className={`rounded-xl border p-3 transition-colors ${
-                      isActive ? "ring-2 ring-teal-500/50" : "opacity-75"
-                    }`}
-                    style={{ borderColor: "var(--xpa-border)" }}
-                  >
-                    <div className="text-xs font-semibold">{info.title}</div>
-                    <div className="mt-0.5 font-mono text-[11px]" style={{ color: "var(--xpa-muted)" }}>
-                      {stateKey}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
-          {capabilities && (
-            <section
-              className="rounded-2xl border p-5 backdrop-blur-md"
-              style={{
-                backgroundColor: "var(--xpa-surface-strong)",
-                borderColor: "var(--xpa-border)",
-              }}
-            >
-              <h3 className="text-sm font-semibold">底层引擎合规与安全声明</h3>
-              <ul className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
-                <li>按页内存只读 SQLCipher：{capabilities.readOnlySqlcipher ? "已启用" : "未启用"}</li>
-                <li>纯硬盘缓存图片密钥推导：{capabilities.pureDiskImageKeys ? "已启用" : "未启用"}</li>
-                <li>零常驻微信进程注入：{capabilities.zeroProcessInjection ? "已物理剔除" : "未确认"}</li>
-                <li>
-                  Windows x64 一次取钥模块：{capabilities.windowsDbKeySupported ? "本机可用" : "非当前平台"}
-                </li>
-              </ul>
-            </section>
-          )}
-
-          {lastRejection && (
-            <section
-              className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs"
-              role="alert"
-            >
-              <div className="font-semibold text-rose-700 dark:text-rose-300">
-                结构化拦截回执：{lastRejection.code}（{lastRejection.state}）
-              </div>
-              <p className="mt-1">{lastRejection.message}</p>
-              <p className="mt-1 opacity-80">引导动作：{lastRejection.nextAction}</p>
-            </section>
-          )}
         </Tabs.Content>
 
-        <Tabs.Content value="chats" className="mx-auto max-w-4xl outline-none">
-          <div
-            className="rounded-2xl border p-6"
-            style={{
-              backgroundColor: "var(--xpa-surface-strong)",
-              borderColor: "var(--xpa-border)",
-            }}
-          >
-            <h2 className="text-lg font-semibold">聊天记录（切片 1 占位框架）</h2>
-            <p className="mt-2 text-sm" style={{ color: "var(--xpa-muted)" }}>
-              底层只读 SQLCipher 引擎与消息解析模块已迁入就绪，完整好友/群聊筛选与对话预览将在切片 4 落地。
-            </p>
-          </div>
+        <Tabs.Content value="moments" className="outline-none">
+          <MomentsView
+            demoMode={demoMode}
+            currentState={effectiveEvaluation.state}
+            moments={DEMO_MOMENTS}
+            chats={DEMO_CHATS}
+            selectedChatIds={selectedChatIds}
+            selectedMomentIds={selectedMomentIds}
+            onToggleSelectMoment={handleToggleSelectMoment}
+            onToggleSelectChat={handleToggleSelectChat}
+            onOpenLightbox={handleOpenLightbox}
+            onNavigate={setActiveTab}
+            onEnableDemoMode={() => handleToggleDemoMode(true)}
+          />
         </Tabs.Content>
 
-        <Tabs.Content value="moments" className="mx-auto max-w-4xl outline-none">
-          <div
-            className="rounded-2xl border p-6"
-            style={{
-              backgroundColor: "var(--xpa-surface-strong)",
-              borderColor: "var(--xpa-border)",
-            }}
-          >
-            <h2 className="text-lg font-semibold">朋友圈九宫格（切片 1 占位框架）</h2>
-            <p className="mt-2 text-sm" style={{ color: "var(--xpa-muted)" }}>
-              底层朋友圈 XML 解析与纯硬盘图片解密核心已迁入就绪，双通道原图与九宫格浏览将在切片 3 / 切片 4 落地。
-            </p>
-          </div>
-        </Tabs.Content>
-
-        <Tabs.Content value="export" className="mx-auto max-w-4xl outline-none">
-          <div
-            className="rounded-2xl border p-6"
-            style={{
-              backgroundColor: "var(--xpa-surface-strong)",
-              borderColor: "var(--xpa-border)",
-            }}
-          >
-            <h2 className="text-lg font-semibold">WorkBuddy 资产包导出（切片 1 占位框架）</h2>
-            <p className="mt-2 text-sm" style={{ color: "var(--xpa-muted)" }}>
-              一键干净资产包（含每周增量与 10 分钟脱敏样例包）将在切片 5 落地。
-            </p>
-          </div>
+        <Tabs.Content value="export" className="outline-none">
+          <ExportView
+            demoMode={demoMode}
+            currentState={effectiveEvaluation.state}
+            chats={DEMO_CHATS}
+            moments={DEMO_MOMENTS}
+            selectedChatIds={selectedChatIds}
+            selectedMomentIds={selectedMomentIds}
+            onRunningChange={setExportRunning}
+            onNavigate={setActiveTab}
+            onEnableDemoMode={() => handleToggleDemoMode(true)}
+          />
         </Tabs.Content>
       </main>
+
+      <ImageLightbox
+        items={lightboxItems}
+        activeIndex={lightboxIndex}
+        onClose={handleCloseLightbox}
+        onChangeIndex={setLightboxIndex}
+      />
     </Tabs.Root>
   );
 }
