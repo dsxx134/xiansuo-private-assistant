@@ -728,7 +728,10 @@ fn expand_userprofile_prefix(raw: &str, userprofile: Option<&Path>) -> Option<Pa
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() >= TOKEN.len() && trimmed[..TOKEN.len()].eq_ignore_ascii_case(TOKEN) {
+    if trimmed
+        .get(..TOKEN.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TOKEN))
+    {
         let rest = trimmed[TOKEN.len()..].trim_start_matches(['\\', '/']);
         return userprofile.map(|profile| {
             let mut base = profile.to_path_buf();
@@ -1096,6 +1099,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(expanded, PathBuf::from("/Users/test").join("Documents"));
+    }
+
+    #[test]
+    fn expand_userprofile_prefix_is_utf8_safe_for_chinese_paths() {
+        let profile = Path::new("/Users/test");
+        let cn_profile = Path::new(r"D:\用户目录\张三");
+
+        // 字节 13 恰好落在「档」「三」等 UTF-8 多字节字符中间，必须原样返回且不 panic
+        let cn_docs = r"D:\我的文档";
+        assert!(!cn_docs.is_char_boundary(13));
+        assert_eq!(
+            expand_userprofile_prefix(cn_docs, Some(profile)),
+            Some(PathBuf::from(cn_docs))
+        );
+
+        let cn_user_docs = ["C:", "Users", "张三", "Documents"].join("\\");
+        assert!(!cn_user_docs.is_char_boundary(13));
+        assert_eq!(
+            expand_userprofile_prefix(&cn_user_docs, Some(profile)),
+            Some(PathBuf::from(&cn_user_docs))
+        );
+
+        assert_eq!(
+            expand_userprofile_prefix(r"D:\文", Some(profile)),
+            Some(PathBuf::from(r"D:\文"))
+        );
+
+        // 大小写不敏感的 `%USERPROFILE%` 展开与中文用户/子路径兼容
+        assert_eq!(
+            expand_userprofile_prefix(r"%userprofile%\Documents", Some(profile)),
+            Some(profile.join("Documents"))
+        );
+        assert_eq!(
+            expand_userprofile_prefix(r"%USERPROFILE%\我的文档", Some(cn_profile)),
+            Some(cn_profile.join("我的文档"))
+        );
+        assert_eq!(
+            expand_userprofile_prefix("%USERPROFILE%", Some(cn_profile)),
+            Some(cn_profile.to_path_buf())
+        );
     }
 
     #[test]

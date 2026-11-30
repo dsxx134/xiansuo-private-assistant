@@ -167,14 +167,21 @@ export function App() {
   );
 
   const refreshEnvironment = useCallback(
-    async (overrides?: { yellowAck?: boolean; accountId?: string; dataDir?: string }) => {
+    async (overrides?: {
+      yellowAck?: boolean;
+      accountId?: string;
+      dataDir?: string;
+      preserveRejection?: boolean;
+    }) => {
       if (!isTauriRuntime()) {
         setIpcNotice("当前为纯浏览器预览模式（未挂载 Tauri 桌面宿主）。");
         return;
       }
       const seq = ++probeSeqRef.current;
       setBusy(true);
-      setLastRejection(null);
+      if (!overrides?.preserveRejection) {
+        setLastRejection(null);
+      }
       try {
         const paths = buildCommonPaths({
           dataDir: overrides?.dataDir,
@@ -201,8 +208,9 @@ export function App() {
         const currentAcct = paths.accountId ?? "";
         const acctStillExists =
           currentAcct !== "" && probe.accounts.some((a) => a.accountId === currentAcct);
-        if (!acctStillExists) {
-          setSelectedAccountId(probe.selectedAccountId ?? "");
+        if (currentAcct !== "" && !acctStillExists) {
+          setSelectedAccountId("");
+          formRef.current.selectedAccountId = "";
         }
         setIpcNotice(
           `已连通桌面内核 v${h.appVersion}（${h.platform}/${h.arch} · 纯磁盘只读模式 · 零接触进程）`
@@ -253,6 +261,7 @@ export function App() {
           timeoutSecs: 60,
         });
         setSelectedAccountId(res.accountId);
+        formRef.current.selectedAccountId = res.accountId;
         setActionMessage(
           `✅ ${res.summary}（凭据后端：${res.storageBackend}，版本：${res.wechatVersion}）`
         );
@@ -266,6 +275,9 @@ export function App() {
           setActionMessage(null);
         } else {
           setActionMessage(`一次取钥调用异常：${String(err)}`);
+        }
+        if (cancelled) {
+          await refreshEnvironment({ yellowAck: false, preserveRejection: true });
         }
       } finally {
         setCapturing(false);
@@ -726,6 +738,7 @@ export function App() {
                   onChange={(e) => {
                     setDataDir(e.target.value);
                     setSelectedAccountId("");
+                    formRef.current.selectedAccountId = "";
                   }}
                   placeholder="留空则自动探测"
                   className="rounded-lg border bg-transparent px-2.5 py-1.5"
@@ -739,12 +752,13 @@ export function App() {
                   onChange={(e) => {
                     const next = e.target.value;
                     setSelectedAccountId(next);
+                    formRef.current.selectedAccountId = next;
                     void refreshEnvironment({ accountId: next });
                   }}
                   className="rounded-lg border bg-transparent px-2.5 py-1.5"
                   style={{ borderColor: "var(--xpa-border)" }}
                 >
-                  <option value="">自动选择首个账号</option>
+                  <option value="">自动匹配当前登录/已有密钥账号（推荐）</option>
                   {(winProbe?.accounts ?? []).map((acct) => (
                     <option key={acct.accountId} value={acct.accountId}>
                       {acct.accountId}（{acct.hasStoredDbKey ? "已有密钥" : "待取钥"}）
