@@ -24,7 +24,7 @@ const STATE_LABELS: Record<
 > = {
   env_unready: {
     title: "环境未就绪",
-    badgeClass: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
+    badgeClass: "bg-amber-500/15 text-amber-900 dark:text-amber-300 border-amber-600/40",
     hint: "未检测到微信数据目录或尚未授予磁盘只读访问权限。",
   },
   version_gated: {
@@ -47,7 +47,7 @@ const STATE_LABELS: Record<
 const NAV_ITEMS: Array<{ value: NavSection; label: string; caption: string }> = [
   { value: "overview", label: "概览", caption: "环境体检与只读保障" },
   { value: "chats", label: "聊天记录", caption: "切片 4 接入会话检索" },
-  { value: "moments", label: "朋友圈", caption: "切片 4 接入九宫格预览" },
+  { value: "moments", label: "朋友圈", caption: "双通道原图与残影去重" },
   { value: "export", label: "导出任务", caption: "切片 5 接入 WorkBuddy 包" },
 ];
 
@@ -323,10 +323,12 @@ export function App() {
             </div>
           </section>
 
-          <MacAccessWizard
-            platform={health?.platform ?? "macos"}
-            onReadyChange={handleMacReadyChange}
-          />
+          {(!isTauriRuntime() || health?.platform === "macos") && (
+            <MacAccessWizard
+              platform={health?.platform ?? "macos"}
+              onReadyChange={handleMacReadyChange}
+            />
+          )}
 
           {capabilities && (
             <section

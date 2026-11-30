@@ -391,13 +391,24 @@ impl CloudMediaFetcher for SystemCurlCloudFetcher {
         };
         let timeout_arg = self.timeout_secs.max(1).to_string();
         let max_bytes_arg = self.max_bytes.max(1024).to_string();
-        let output = Command::new(curl_bin)
+        let mut cmd = Command::new(curl_bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd
             .args([
                 "--silent",
                 "--show-error",
                 "--location",
                 "--proto",
                 "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "3",
                 "--max-time",
                 &timeout_arg,
                 "--max-filesize",

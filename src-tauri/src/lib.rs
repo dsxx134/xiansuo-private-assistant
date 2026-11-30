@@ -897,6 +897,10 @@ pub fn run() {
 
     let builder = if verify_ipc_mode {
         builder.setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
+            }
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("线索 AI 私域助手（IPC 双路自检中）");
                 let _ = window.hide();
@@ -910,7 +914,13 @@ pub fn run() {
             Ok(())
         })
     } else {
-        builder
+        builder.setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            Ok(())
+        })
     };
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

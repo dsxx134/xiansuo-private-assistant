@@ -30,6 +30,7 @@ const PROBE_STATUS_META: Record<
 };
 
 export function MacAccessWizard({ platform, onReadyChange }: MacAccessWizardProps) {
+  const isMacPlatform = platform === "macos";
   const [probe, setProbe] = useState<DirectoryProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const probingRef = useRef(false);
@@ -46,7 +47,7 @@ export function MacAccessWizard({ platform, onReadyChange }: MacAccessWizardProp
   const [wizardError, setWizardError] = useState<CommandError | null>(null);
 
   const runProbe = useCallback(async () => {
-    if (!isTauriRuntime() || probingRef.current) {
+    if (!isTauriRuntime() || !isMacPlatform || probingRef.current) {
       return;
     }
     probingRef.current = true;
@@ -69,16 +70,19 @@ export function MacAccessWizard({ platform, onReadyChange }: MacAccessWizardProp
       probingRef.current = false;
       setProbing(false);
     }
-  }, []);
+  }, [isMacPlatform]);
 
-  // 初次进入自动执行 5 秒防挂死体检
+  // 初次进入自动执行 5 秒防挂死体检（仅 macOS 端触发）
   useEffect(() => {
+    if (!isMacPlatform) {
+      return;
+    }
     void runProbe();
-  }, [runProbe]);
+  }, [isMacPlatform, runProbe]);
 
   // 权限尚未生效时在上一次体检结束后间隔 3 秒串行复检（严禁重叠并发探测），授权后自动亮绿灯进入下一步
   useEffect(() => {
-    if (!isTauriRuntime() || !autoPoll || probing) {
+    if (!isTauriRuntime() || !isMacPlatform || !autoPoll || probing) {
       return;
     }
     if (probe?.status === "readable") {
@@ -88,11 +92,11 @@ export function MacAccessWizard({ platform, onReadyChange }: MacAccessWizardProp
       void runProbe();
     }, 3000);
     return () => window.clearTimeout(timer);
-  }, [autoPoll, probe?.status, probing, runProbe]);
+  }, [autoPoll, isMacPlatform, probe?.status, probing, runProbe]);
 
   // 选中账号变化时查询 macOS Keychain 是否已有持久化的验证密钥
   useEffect(() => {
-    if (!isTauriRuntime() || probe?.status !== "readable") {
+    if (!isTauriRuntime() || !isMacPlatform || probe?.status !== "readable") {
       return;
     }
     let cancelled = false;
@@ -106,7 +110,7 @@ export function MacAccessWizard({ platform, onReadyChange }: MacAccessWizardProp
     return () => {
       cancelled = true;
     };
-  }, [onReadyChange, probe?.status, selectedAccount]);
+  }, [isMacPlatform, onReadyChange, probe?.status, selectedAccount]);
 
   const handleOpenSettings = useCallback(async () => {
     setWizardError(null);
@@ -185,14 +189,33 @@ export function MacAccessWizard({ platform, onReadyChange }: MacAccessWizardProp
   }, [keyInput, onReadyChange, saveToKeychain, selectedAccount]);
 
   const handleClearKeychain = useCallback(async () => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || !isMacPlatform) return;
+    setWizardError(null);
     const slot = selectedAccount || "default";
-    await clearSavedKeychainKeys(slot);
-    setImportResult(null);
-    const kc = await getSavedKeychainStatus(slot);
-    setKeychainStatus(kc);
-    onReadyChange?.(false, selectedAccount || null);
-  }, [onReadyChange, selectedAccount]);
+    try {
+      await clearSavedKeychainKeys(slot);
+      setImportResult(null);
+      const kc = await getSavedKeychainStatus(slot);
+      setKeychainStatus(kc);
+      onReadyChange?.(false, selectedAccount || null);
+    } catch (err) {
+      if (isCommandError(err)) {
+        setWizardError(err);
+      } else {
+        setWizardError({
+          code: "KEYCHAIN_DELETE_FAILED",
+          state: "key_missing_or_invalid",
+          message: `清除 Keychain 密钥失败：${String(err)}`,
+          recoverable: true,
+          nextAction: "请确认系统登录钥匙串已解锁后重试。",
+        });
+      }
+    }
+  }, [isMacPlatform, onReadyChange, selectedAccount]);
+
+  if (isTauriRuntime() && !isMacPlatform) {
+    return null;
+  }
 
   const step1Done = probe?.status === "readable";
   const step3Done = Boolean(importResult || keychainStatus?.hasSavedKey);

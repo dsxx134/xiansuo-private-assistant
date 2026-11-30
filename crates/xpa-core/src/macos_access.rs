@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+#[cfg(target_os = "macos")]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -140,8 +141,15 @@ pub fn mask_account_label(dir_name: &str, index: usize) -> String {
 /// 立即返回 [`DirectoryProbeStatus::TimedOut`]（对应 `env_unready`），绝不阻塞主线程或界面。
 #[must_use]
 pub fn probe_directory_with_timeout(dir: &Path, timeout: Duration) -> DirectoryProbeResult {
-    let mut cmd = build_os_dir_probe_command(dir);
-    probe_with_command(&mut cmd, Some(dir), timeout)
+    #[cfg(windows)]
+    {
+        probe_directory_via_read_dir(dir, timeout)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = build_os_dir_probe_command(dir);
+        probe_with_command(&mut cmd, Some(dir), timeout)
+    }
 }
 
 /// 使用默认 5 秒防挂死超时探测 macOS 默认微信 4.x 数据目录。
@@ -164,19 +172,72 @@ pub fn probe_default_macos_wechat_dir(timeout: Duration) -> DirectoryProbeResult
     probe_directory_with_timeout(&dir, timeout)
 }
 
+#[cfg(any(windows, test))]
+fn probe_directory_via_read_dir(dir: &Path, timeout: Duration) -> DirectoryProbeResult {
+    use std::io::ErrorKind;
+    use std::sync::mpsc;
+
+    #[derive(Debug)]
+    enum ReadDirOutcome {
+        Readable(Vec<DiscoveredAccountSummary>),
+        PermissionDenied,
+        NotFound,
+        IoError,
+    }
+
+    let started = Instant::now();
+    let dir_owned = dir.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+
+    let spawn_res = std::thread::Builder::new()
+        .name("xpa-dir-probe".into())
+        .spawn(move || {
+            let outcome = match std::fs::read_dir(&dir_owned) {
+                Ok(entries) => {
+                    let mut names = Vec::new();
+                    for entry in entries.flatten() {
+                        names.push(entry.file_name().to_string_lossy().into_owned());
+                    }
+                    let accounts = summarize_discovered_account_names(&dir_owned, &names);
+                    ReadDirOutcome::Readable(accounts)
+                }
+                Err(err) => match err.kind() {
+                    ErrorKind::NotFound => ReadDirOutcome::NotFound,
+                    ErrorKind::PermissionDenied => ReadDirOutcome::PermissionDenied,
+                    _ => ReadDirOutcome::IoError,
+                },
+            };
+            let _ = tx.send(outcome);
+        });
+
+    if spawn_res.is_err() {
+        return build_io_error_probe_result(
+            started,
+            "无法启动只读目录探测工作线程，请检查本机运行环境。",
+        );
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(ReadDirOutcome::Readable(discovered_accounts)) => {
+            build_readable_probe_result(started, discovered_accounts)
+        }
+        Ok(ReadDirOutcome::PermissionDenied) => build_permission_denied_probe_result(started),
+        Ok(ReadDirOutcome::NotFound) => build_not_found_probe_result(started),
+        Ok(ReadDirOutcome::IoError) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            build_io_error_probe_result(
+                started,
+                "本地微信数据目录读取失败，已按未就绪状态安全拦停。",
+            )
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => build_timed_out_probe_result(started, timeout),
+    }
+}
+
+#[cfg(not(windows))]
 fn build_os_dir_probe_command(dir: &Path) -> Command {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg("dir").arg("/B").arg(dir);
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        let mut cmd = Command::new("/bin/ls");
-        cmd.arg("-1A").arg("--").arg(dir);
-        cmd
-    }
+    let mut cmd = Command::new("/bin/ls");
+    cmd.env("LC_ALL", "C").arg("-1A").arg("--").arg(dir);
+    cmd
 }
 
 /// 使用自定义子进程命令执行带超时防挂死保护的目录探测（便于单元测试模拟沙箱挂死超时）。
@@ -187,23 +248,21 @@ pub fn probe_with_command(
     timeout: Duration,
 ) -> DirectoryProbeResult {
     let started = Instant::now();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let Ok(mut child) = cmd.spawn() else {
-        return DirectoryProbeResult {
-            status: DirectoryProbeStatus::IoError,
-            readiness_state: RuntimeReadinessState::EnvUnready,
-            data_dir_exists: false,
-            full_disk_access_granted: false,
-            timed_out: false,
-            elapsed_ms: elapsed_ms(started),
-            account_count: 0,
-            discovered_accounts: Vec::new(),
-            summary: "无法启动只读目录探测子进程，请检查本机运行环境。".into(),
-            next_action: "请重启应用后点击「重新体检」，或确认系统磁盘访问权限。".into(),
-        };
+        return build_io_error_probe_result(
+            started,
+            "无法启动只读目录探测子进程，请检查本机运行环境。",
+        );
     };
 
     let poll_interval = Duration::from_millis(20);
@@ -222,39 +281,16 @@ pub fn probe_with_command(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return DirectoryProbeResult {
-                    status: DirectoryProbeStatus::IoError,
-                    readiness_state: RuntimeReadinessState::EnvUnready,
-                    data_dir_exists: false,
-                    full_disk_access_granted: false,
-                    timed_out: false,
-                    elapsed_ms: elapsed_ms(started),
-                    account_count: 0,
-                    discovered_accounts: Vec::new(),
-                    summary: "等待只读目录探测子进程时出现系统异常。".into(),
-                    next_action: "请重试目录体检并确认已授予「完全磁盘访问权限」。".into(),
-                };
+                return build_io_error_probe_result(
+                    started,
+                    "等待只读目录探测子进程时出现系统异常。",
+                );
             }
         }
     };
 
     let Some(exit_status) = status else {
-        return DirectoryProbeResult {
-            status: DirectoryProbeStatus::TimedOut,
-            readiness_state: RuntimeReadinessState::EnvUnready,
-            data_dir_exists: false,
-            full_disk_access_granted: false,
-            timed_out: true,
-            elapsed_ms: elapsed_ms(started),
-            account_count: 0,
-            discovered_accounts: Vec::new(),
-            summary: format!(
-                "微信容器目录探测超过 {} 秒未响应，已触发防挂死保护并安全返回。",
-                timeout.as_secs().max(1)
-            ),
-            next_action: "请前往系统设置「隐私与安全性 → 完全磁盘访问权限」勾选本应用后重新体检。"
-                .into(),
-        };
+        return build_timed_out_probe_result(started, timeout);
     };
 
     let output = child.wait_with_output();
@@ -270,57 +306,95 @@ pub fn probe_with_command(
         let discovered_accounts = inspect_dir
             .map(|dir| summarize_discovered_accounts(dir, &stdout_text))
             .unwrap_or_default();
-        let account_count = discovered_accounts.len();
-        return DirectoryProbeResult {
-            status: DirectoryProbeStatus::Readable,
-            readiness_state: RuntimeReadinessState::KeyMissingOrInvalid,
-            data_dir_exists: true,
-            full_disk_access_granted: true,
-            timed_out: false,
-            elapsed_ms: elapsed_ms(started),
-            account_count,
-            discovered_accounts,
-            summary: if account_count > 0 {
-                format!("已通过磁盘权限体检，检测到 {account_count} 个本地微信账号目录（只读）。")
-            } else {
-                "微信数据目录可读，已通过完全磁盘访问权限体检。".into()
-            },
-            next_action: "进入下一步：导入 64 位主密钥或 wechat-keys.json 开始离线只读同步。".into(),
-        };
+        return build_readable_probe_result(started, discovered_accounts);
     }
 
     let stderr_lower = stderr_text.to_ascii_lowercase();
     if is_permission_denied_stderr(&stderr_lower) {
-        return DirectoryProbeResult {
-            status: DirectoryProbeStatus::PermissionDenied,
-            readiness_state: RuntimeReadinessState::EnvUnready,
-            data_dir_exists: true,
-            full_disk_access_granted: false,
-            timed_out: false,
-            elapsed_ms: elapsed_ms(started),
-            account_count: 0,
-            discovered_accounts: Vec::new(),
-            summary: "检测到微信沙箱目录受系统权限保护（EPERM），尚未授予完全磁盘访问权限。".into(),
-            next_action: "请点击「打开系统设置」前往「完全磁盘访问权限」勾选本应用，授权后将自动亮绿灯。"
-                .into(),
-        };
+        return build_permission_denied_probe_result(started);
     }
 
     if is_not_found_stderr(&stderr_lower) {
-        return DirectoryProbeResult {
-            status: DirectoryProbeStatus::NotFound,
-            readiness_state: RuntimeReadinessState::EnvUnready,
-            data_dir_exists: false,
-            full_disk_access_granted: false,
-            timed_out: false,
-            elapsed_ms: elapsed_ms(started),
-            account_count: 0,
-            discovered_accounts: Vec::new(),
-            summary: "未检测到本地微信 4.x 数据目录。".into(),
-            next_action: "请先在本机安装并登录桌面版微信 4.x，或授予磁盘权限后重新体检。".into(),
-        };
+        return build_not_found_probe_result(started);
     }
 
+    build_io_error_probe_result(started, "本地微信数据目录读取失败，已按未就绪状态安全拦停。")
+}
+
+fn build_readable_probe_result(
+    started: Instant,
+    discovered_accounts: Vec<DiscoveredAccountSummary>,
+) -> DirectoryProbeResult {
+    let account_count = discovered_accounts.len();
+    DirectoryProbeResult {
+        status: DirectoryProbeStatus::Readable,
+        readiness_state: RuntimeReadinessState::KeyMissingOrInvalid,
+        data_dir_exists: true,
+        full_disk_access_granted: true,
+        timed_out: false,
+        elapsed_ms: elapsed_ms(started),
+        account_count,
+        discovered_accounts,
+        summary: if account_count > 0 {
+            format!("已通过磁盘权限体检，检测到 {account_count} 个本地微信账号目录（只读）。")
+        } else {
+            "微信数据目录可读，已通过完全磁盘访问权限体检。".into()
+        },
+        next_action: "进入下一步：导入 64 位主密钥或 wechat-keys.json 开始离线只读同步。".into(),
+    }
+}
+
+fn build_permission_denied_probe_result(started: Instant) -> DirectoryProbeResult {
+    DirectoryProbeResult {
+        status: DirectoryProbeStatus::PermissionDenied,
+        readiness_state: RuntimeReadinessState::EnvUnready,
+        data_dir_exists: true,
+        full_disk_access_granted: false,
+        timed_out: false,
+        elapsed_ms: elapsed_ms(started),
+        account_count: 0,
+        discovered_accounts: Vec::new(),
+        summary: "检测到微信沙箱目录受系统权限保护（EPERM），尚未授予完全磁盘访问权限。".into(),
+        next_action: "请点击「打开系统设置」前往「完全磁盘访问权限」勾选本应用，授权后将自动亮绿灯。"
+            .into(),
+    }
+}
+
+fn build_not_found_probe_result(started: Instant) -> DirectoryProbeResult {
+    DirectoryProbeResult {
+        status: DirectoryProbeStatus::NotFound,
+        readiness_state: RuntimeReadinessState::EnvUnready,
+        data_dir_exists: false,
+        full_disk_access_granted: false,
+        timed_out: false,
+        elapsed_ms: elapsed_ms(started),
+        account_count: 0,
+        discovered_accounts: Vec::new(),
+        summary: "未检测到本地微信 4.x 数据目录。".into(),
+        next_action: "请先在本机安装并登录桌面版微信 4.x，或授予磁盘权限后重新体检。".into(),
+    }
+}
+
+fn build_timed_out_probe_result(started: Instant, timeout: Duration) -> DirectoryProbeResult {
+    DirectoryProbeResult {
+        status: DirectoryProbeStatus::TimedOut,
+        readiness_state: RuntimeReadinessState::EnvUnready,
+        data_dir_exists: false,
+        full_disk_access_granted: false,
+        timed_out: true,
+        elapsed_ms: elapsed_ms(started),
+        account_count: 0,
+        discovered_accounts: Vec::new(),
+        summary: format!(
+            "微信容器目录探测超过 {} 秒未响应，已触发防挂死保护并安全返回。",
+            timeout.as_secs().max(1)
+        ),
+        next_action: "请前往系统设置「隐私与安全性 → 完全磁盘访问权限」勾选本应用后重新体检。"
+            .into(),
+    }
+}
+
+fn build_io_error_probe_result(started: Instant, summary: &str) -> DirectoryProbeResult {
     DirectoryProbeResult {
         status: DirectoryProbeStatus::IoError,
         readiness_state: RuntimeReadinessState::EnvUnready,
@@ -330,7 +404,7 @@ pub fn probe_with_command(
         elapsed_ms: elapsed_ms(started),
         account_count: 0,
         discovered_accounts: Vec::new(),
-        summary: "本地微信数据目录读取失败，已按未就绪状态安全拦停。".into(),
+        summary: summary.into(),
         next_action: "请确认已授予「完全磁盘访问权限」且微信数据目录可正常访问后重试。".into(),
     }
 }
@@ -355,8 +429,17 @@ fn is_not_found_stderr(stderr_lower: &str) -> bool {
 }
 
 fn summarize_discovered_accounts(dir: &Path, ls_stdout: &str) -> Vec<DiscoveredAccountSummary> {
-    let mut entries: Vec<&str> = ls_stdout
-        .lines()
+    let names: Vec<String> = ls_stdout.lines().map(str::to_owned).collect();
+    summarize_discovered_account_names(dir, &names)
+}
+
+fn summarize_discovered_account_names(
+    dir: &Path,
+    raw_names: &[String],
+) -> Vec<DiscoveredAccountSummary> {
+    let mut entries: Vec<&str> = raw_names
+        .iter()
+        .map(String::as_str)
         .map(str::trim)
         .filter(|line| {
             !line.is_empty()
@@ -1116,7 +1199,7 @@ impl KeyStore for MacOsKeychainStore {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (account_slot, bundle);
+            let _ = (&self.service, &self.custom_keychain, account_slot, bundle);
             Err(CommandError {
                 code: "KEYCHAIN_UNSUPPORTED".into(),
                 state: RuntimeReadinessState::KeyMissingOrInvalid,
@@ -1365,6 +1448,19 @@ mod tests {
         assert_eq!(missing.status, DirectoryProbeStatus::NotFound);
         assert_eq!(missing.readiness_state, RuntimeReadinessState::EnvUnready);
         assert!(!missing.data_dir_exists);
+
+        // 同步直接验证 Windows 同款独立线程 std::fs::read_dir 探测路径（不依赖系统 locale/cmd 输出）
+        let ok_native = probe_directory_via_read_dir(&dir, Duration::from_secs(2));
+        assert_eq!(ok_native.status, DirectoryProbeStatus::Readable);
+        assert_eq!(ok_native.account_count, 1);
+        assert!(ok_native.discovered_accounts[0].has_sns_db);
+        assert!(ok_native.discovered_accounts[0].has_sns_img_cache);
+
+        let missing_native =
+            probe_directory_via_read_dir(&dir.join("does_not_exist_zh_中文路径"), Duration::from_secs(2));
+        assert_eq!(missing_native.status, DirectoryProbeStatus::NotFound);
+        assert_eq!(missing_native.readiness_state, RuntimeReadinessState::EnvUnready);
+        assert!(!missing_native.data_dir_exists);
 
         // 模拟 EPERM 输出（不依赖 root/chmod 边界，跨平台稳定）
         #[cfg(windows)]
