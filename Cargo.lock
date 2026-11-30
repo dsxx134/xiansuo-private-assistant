@@ -4886,10 +4886,13 @@ dependencies = [
 name = "xiansuo-private-assistant"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "jpeg-encoder",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tempfile",
  "xpa-core",
  "xpa-native",
 ]
@@ -4918,6 +4921,8 @@ dependencies = [
  "rust_h265",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
  "thiserror 2.0.21",
  "url",
  "walkdir",

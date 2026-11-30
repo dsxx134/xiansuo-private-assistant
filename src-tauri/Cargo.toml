@@ -21,7 +21,11 @@ xpa-core = { path = "../crates/xpa-core" }
 xpa-native = { path = "../crates/xpa-native" }
 
 [dev-dependencies]
+aes.workspace = true
+jpeg-encoder.workspace = true
 tauri = { version = "~2.12.7", features = ["test"] }
+tempfile.workspace = true
+xpa-native = { path = "../crates/xpa-native", features = ["test-fixtures"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

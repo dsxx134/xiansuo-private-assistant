@@ -6,6 +6,7 @@
 
 pub mod cipher_vfs;
 pub mod contact;
+pub mod credential_store;
 pub mod db;
 pub mod entities;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -23,6 +24,7 @@ pub mod sns;
 pub mod sqlcipher;
 pub mod stats;
 pub mod wcdb;
+pub mod win_wechat;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub mod windows_db_key;
 pub mod wxkey;

@@ -50,6 +50,80 @@ pub enum VersionGateLevel {
     Red,
 }
 
+/// 闭区间版本范围（含起止版本号）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionRange {
+    /// 区间起点（含）。
+    pub min: (u32, u32, u32, u32),
+    /// 区间终点（含）。
+    pub max: (u32, u32, u32, u32),
+}
+
+impl VersionRange {
+    /// 判断版本元组 `v` 是否落在本闭区间内。
+    #[must_use]
+    pub const fn contains(self, v: (u32, u32, u32, u32)) -> bool {
+        let ge_min = v.0 > self.min.0
+            || (v.0 == self.min.0
+                && (v.1 > self.min.1
+                    || (v.1 == self.min.1
+                        && (v.2 > self.min.2 || (v.2 == self.min.2 && v.3 >= self.min.3)))));
+        let le_max = v.0 < self.max.0
+            || (v.0 == self.max.0
+                && (v.1 < self.max.1
+                    || (v.1 == self.max.1
+                        && (v.2 < self.max.2 || (v.2 == self.max.2 && v.3 <= self.max.3)))));
+        ge_min && le_max
+    }
+}
+
+/// Windows 微信红/黄/绿版本安全策略表。
+///
+/// 在独立干净 Windows 测试机完成真微信实测后，只需把实测通过的 4.x 版本区间回填到
+/// `green_ranges`，或把确认高风控的版本登记到 `known_high_risk_ranges` 即可生效。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionGatePolicy {
+    /// 经实机验证通过的 4.x 绿灯版本区间。
+    pub green_ranges: &'static [VersionRange],
+    /// 已知高风控或不兼容的 4.x 红灯拦截区间。
+    pub known_high_risk_ranges: &'static [VersionRange],
+    /// 面向用户的绿灯区间简要说明。
+    pub green_policy_summary: &'static str,
+}
+
+/// 当前内置的 Windows 微信版本安全策略表。
+///
+/// - 绿灯：`4.0.0.0` ~ `4.0.x.y`（已验证基线区间）；
+/// - 黄灯：其余未实测的 `4.1.x+` 新版本（特别是 `4.1.4+` 需在干净测试机实测后回填绿灯清单）；
+/// - 红灯：微信 `3.x` 老版本、未知主版本或登记的高风控版本。
+pub const DEFAULT_WINDOWS_VERSION_POLICY: VersionGatePolicy = VersionGatePolicy {
+    green_ranges: &[VersionRange {
+        min: (4, 0, 0, 0),
+        max: (4, 0, u32::MAX, u32::MAX),
+    }],
+    known_high_risk_ranges: &[],
+    green_policy_summary: "已验证绿灯区间：4.0.x（4.1.x+ 新版本将触发黄灯确认，待真机实测回填绿灯清单）",
+};
+
+/// Windows 微信红/黄/绿版本安全检定的结构化结论。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionGateDecision {
+    /// 红 / 黄 / 绿安全级别。
+    pub level: VersionGateLevel,
+    /// 检测到的原始版本号（若未检测到则为 `null`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_version: Option<String>,
+    /// 面向用户的清晰人话判定说明。
+    pub reason: String,
+    /// 当前策略的绿灯区间说明。
+    pub green_policy_summary: String,
+    /// 是否需要用户显式确认风险后才能继续一次取钥（仅黄灯为 `true`）。
+    pub requires_confirmation: bool,
+    /// 在通过确认（若需）后是否允许执行一次取钥（红灯恒为 `false`）。
+    pub allows_key_capture: bool,
+}
+
 /// 单项健康体检条目。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,24 +271,129 @@ pub fn parse_version_tuple(version: &str) -> Option<(u32, u32, u32, u32)> {
     Some((nums[0], nums[1], nums[2], nums[3]))
 }
 
-/// 判定 Windows 微信版本的红 / 黄 / 绿安全级别。
-///
-/// - `4.0.*` 且在已验证的基线区间内 → `Green`
-/// - 其他 `4.*` 未实测新版本 → `Yellow`（需用户显式勾选风险确认）
-/// - `3.*`、非法版本或其他主版本号 → `Red`（直接拦截）
+/// 按指定策略表判定 Windows 微信版本的红 / 黄 / 绿安全级别。
 #[must_use]
-pub fn classify_windows_wechat_version(version: &str) -> VersionGateLevel {
-    let Some((major, minor, _patch, _build)) = parse_version_tuple(version) else {
+pub fn classify_windows_wechat_version_with_policy(
+    version: &str,
+    policy: &VersionGatePolicy,
+) -> VersionGateLevel {
+    let Some(tuple) = parse_version_tuple(version) else {
         return VersionGateLevel::Red;
     };
-    if major != 4 {
+    if tuple.0 != 4 {
         return VersionGateLevel::Red;
     }
-    if minor == 0 {
+    if policy.known_high_risk_ranges.iter().any(|r| r.contains(tuple)) {
+        return VersionGateLevel::Red;
+    }
+    if policy.green_ranges.iter().any(|r| r.contains(tuple)) {
         VersionGateLevel::Green
     } else {
         VersionGateLevel::Yellow
     }
+}
+
+/// 判定 Windows 微信版本的红 / 黄 / 绿安全级别（使用 [`DEFAULT_WINDOWS_VERSION_POLICY`]）。
+///
+/// - 命中 `green_ranges` 的 `4.x` 版本 → `Green`
+/// - 命中 `known_high_risk_ranges`、`3.*`、非法版本或其他主版本号 → `Red`（直接拦截）
+/// - 其他 `4.*` 未实测新版本 → `Yellow`（需用户显式勾选风险确认）
+#[must_use]
+pub fn classify_windows_wechat_version(version: &str) -> VersionGateLevel {
+    classify_windows_wechat_version_with_policy(version, &DEFAULT_WINDOWS_VERSION_POLICY)
+}
+
+/// 生成带人话原因与确认要求的 Windows 微信红/黄/绿安全门禁判定结果（纯内存/纯磁盘版本号计算，绝不碰进程）。
+#[must_use]
+pub fn evaluate_windows_version_gate_with_policy(
+    version: Option<&str>,
+    policy: &VersionGatePolicy,
+) -> VersionGateDecision {
+    let cleaned = version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let Some(ver_str) = cleaned else {
+        return VersionGateDecision {
+            level: VersionGateLevel::Red,
+            detected_version: None,
+            reason: "未能从磁盘读取到有效微信版本号，已触发红灯拦截以保护账号安全。".into(),
+            green_policy_summary: policy.green_policy_summary.into(),
+            requires_confirmation: false,
+            allows_key_capture: false,
+        };
+    };
+
+    let Some(tuple) = parse_version_tuple(&ver_str) else {
+        return VersionGateDecision {
+            level: VersionGateLevel::Red,
+            detected_version: Some(ver_str),
+            reason: "读取到的微信版本号格式异常，已触发红灯拦截并停止后续取钥。".into(),
+            green_policy_summary: policy.green_policy_summary.into(),
+            requires_confirmation: false,
+            allows_key_capture: false,
+        };
+    };
+
+    if tuple.0 < 4 {
+        return VersionGateDecision {
+            level: VersionGateLevel::Red,
+            detected_version: Some(ver_str),
+            reason: "检测到微信 3.x 或更早老版本（红灯拦截），本助手仅支持微信 4.x 只读结构，请升级后再使用。".into(),
+            green_policy_summary: policy.green_policy_summary.into(),
+            requires_confirmation: false,
+            allows_key_capture: false,
+        };
+    }
+
+    if tuple.0 > 4 {
+        return VersionGateDecision {
+            level: VersionGateLevel::Red,
+            detected_version: Some(ver_str),
+            reason: "检测到不受支持的微信大版本（红灯拦截），已拒绝接触微信进程以避免风控风险。".into(),
+            green_policy_summary: policy.green_policy_summary.into(),
+            requires_confirmation: false,
+            allows_key_capture: false,
+        };
+    }
+
+    if policy.known_high_risk_ranges.iter().any(|r| r.contains(tuple)) {
+        return VersionGateDecision {
+            level: VersionGateLevel::Red,
+            detected_version: Some(ver_str),
+            reason: "当前微信 4.x 版本命中已知高风控拦截清单（红灯拦截），已禁止执行一次取钥。".into(),
+            green_policy_summary: policy.green_policy_summary.into(),
+            requires_confirmation: false,
+            allows_key_capture: false,
+        };
+    }
+
+    if policy.green_ranges.iter().any(|r| r.contains(tuple)) {
+        return VersionGateDecision {
+            level: VersionGateLevel::Green,
+            detected_version: Some(ver_str),
+            reason: "当前微信 4.x 版本位于已实机验证的绿灯安全区间内，可执行一次取钥并离线只读。".into(),
+            green_policy_summary: policy.green_policy_summary.into(),
+            requires_confirmation: false,
+            allows_key_capture: true,
+        };
+    }
+
+    VersionGateDecision {
+        level: VersionGateLevel::Yellow,
+        detected_version: Some(ver_str),
+        reason: "当前微信 4.x 版本尚未进入实机验证绿灯清单（黄灯提醒），需你显式确认风险后才能执行一次取钥；若取消将立即安全退出，不接触微信进程。".into(),
+        green_policy_summary: policy.green_policy_summary.into(),
+        requires_confirmation: true,
+        allows_key_capture: true,
+    }
+}
+
+/// 使用默认策略评估 Windows 微信版本安全门禁。
+#[must_use]
+pub fn evaluate_windows_version_gate(version: Option<&str>) -> VersionGateDecision {
+    evaluate_windows_version_gate_with_policy(version, &DEFAULT_WINDOWS_VERSION_POLICY)
 }
 
 /// 校验 64 位十六进制 SQLCipher 数据库密钥格式（仅检查格式，绝不输出内容）。
@@ -501,15 +680,27 @@ fn default_wechat_data_dir_candidates() -> Vec<PathBuf> {
     dirs
 }
 
-/// 执行宿主真实环境健康自检（不接受任何测试绕过开关）。
+/// 执行宿主真实环境健康自检（不接受任何测试绕过开关；Windows 端纯磁盘探测微信目录与版本，绝不接触进程）。
 #[must_use]
 pub fn default_host_health_check(app_version: &str) -> HealthCheckResponse {
-    let data_dir_exists = detect_default_wechat_data_dir_present();
+    let (data_dir_exists, wechat_version) = if cfg!(windows) {
+        let data_present = xpa_native::win_wechat::discover_windows_data_root(None).is_some()
+            || detect_default_wechat_data_dir_present();
+        let install = xpa_native::win_wechat::discover_windows_wechat_install(None);
+        // 仅当数据目录与微信程序都就绪时再推进版本门禁；缺失程序时归入 env_unready。
+        if !data_present || !install.installed {
+            (false, install.version)
+        } else {
+            (true, install.version)
+        }
+    } else {
+        (detect_default_wechat_data_dir_present(), None)
+    };
     let eval = evaluate_runtime_state(&RuntimeCheckInput {
         platform: None,
         data_dir_exists,
         full_disk_access_granted: true,
-        wechat_version: None,
+        wechat_version,
         yellow_risk_acknowledged: false,
         db_key_hex: None,
     });
